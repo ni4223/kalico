@@ -1,5 +1,7 @@
 # Read the chip UID of each ACE 2 Pro spool tag and set the lane's Spoolman spool
 #
+# Setup, options and troubleshooting: docs/Creator5_ACE_Tag_UID.md
+#
 # The ACE never reports a tag's UID, so this module reads it itself through the
 # MFRC522 register commands of the AFC ACE 2 Pro firmware (AFC_ACE2PRO.bin,
 # opcodes 0x50-0x52), asks Spoolman which spool the tag is linked to and sets

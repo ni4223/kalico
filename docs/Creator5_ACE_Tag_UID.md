@@ -1,0 +1,199 @@
+# Spool tag UID to Spoolman on the ACE 2 Pro
+
+The ACE reads its spools' NFC tags, but it never tells the host what a tag's UID is — only the
+material, colour and temperatures the tag claims. `[AFC_ACE2_uid]` reads the UID itself through the
+reader chip, asks Spoolman which spool that tag is linked to, and sets that spool on the lane. You
+get the real spool, with its remaining weight and your own name for it, instead of whatever the tag
+was factory-stamped with.
+
+It adds no files to AFC's own code and no firmware of its own. It listens to two events
+`AFC_ACE` already sends (`afc_ace:stage_probe_begin`, `afc_ace:post_insert`) and borrows the ACE's
+reader for a few seconds per insert.
+
+## What you need before anything else
+
+**Read this list first.** Three of these are hard blockers and no amount of configuration gets
+around them.
+
+| | |
+|---|---|
+| **An ACE 2 Pro** | ACE 1 has no build of the patched firmware — its flash is nearly full. |
+| **A USB connection to the ACE** | The ACE 2 has no USB socket. It needs Anycubic's own cable rewired to USB-A, so the host talks to the unit directly (it shows up as a CH34x device, `1a86:55d3`). Without this there is no register access and nothing here works. |
+| **This Kalico fork** | The hooks live in the AFC that `FlashForge-C5-Modding-Group/kalico` vendors. Upstream AFC-Klipper-Add-On is a different design and does not send these events. |
+| **Patched ACE firmware** | `AFC_ACE2PRO.bin` — stock V1.1.31 plus a reader passthrough. Step 1 below. |
+| **Spoolman 0.27 or newer** | Older versions have no tag API at all. |
+
+## Setting it up
+
+### 1. Flash the ACE
+
+`AFC_ACE2PRO.bin` is stock ACE 2 Pro firmware V1.1.31 with three extra commands added that pass
+reads and writes straight through to the reader chip. It changes nothing else about how the ACE
+behaves. Get it from AFC's `firmwares/ACE2/` folder, put it in an `ace_firmware/` folder next to
+your `printer.cfg`, then:
+
+```
+AFC_ACE_FLASH UNIT=ACE_1 FILE=AFC_ACE2PRO.bin
+```
+
+Run it with no `FILE=` first to list what it can see. Power-cycle the ACE when it finishes.
+
+### 2. Check the flash took
+
+Restart and look in the log for the unit's device info:
+
+```
+ACE device info: {... 'firmware': 'AFCACE2PRO' ...}
+```
+
+`AFCACE2PRO` is the patched build. Stock reports `V1.1.31` and OpenCubic reports `V1.0.0` — on
+either of those this module stays silent and sends nothing, which is deliberate: the reader commands
+do not exist there and poking at them is not safe.
+
+### 3. Point Moonraker at a Spoolman 0.27+
+
+The lookup is `POST /v1/tag/scan`, Spoolman's own native tag endpoint, made through Moonraker's
+Spoolman proxy. Nothing is matched on the printer. Spoolman answers with the linked spool, and this
+module sets it.
+
+Older Spoolman answers 404 and the console says `Spoolman has no tag API`. Check with:
+
+```
+curl http://<spoolman>:7912/api/v1/info
+```
+
+Then **link each spool's tag in Spoolman** — as a native tag, not in `extra`. The UID is uppercase
+hex with no separators, which is the same format SpoolPainter and the U1's SpoolLink use. Step 5
+below shows you a spool's UID so you can paste it in.
+
+### 4. Turn the factory identify off, and add the module
+
+```ini
+[AFC_ACE2 ACE_1]
+skip_factory_autostage: True
+
+[AFC_ACE2_uid]
+```
+
+Copy `klippy/extras/AFC_ACE2_uid.py` into your Klipper `extras/` folder and **restart the Klipper
+service** — not `FIRMWARE_RESTART`, which keeps the old module loaded. On the Creator 5 that is:
+
+```
+sh /usr/data/opencreator/startup/commands/restart-klipper.sh
+```
+
+> **`skip_factory_autostage: True` is required, and it costs you something.** It is what makes the
+> insert's staging feed long enough to turn the spool a full circumference, which is the only way the
+> tag reliably passes the reader. It also turns the ACE's own tag identify off **for good**, so
+> Spoolman becomes the only source of material, colour and temperatures. A spool whose tag you have
+> not linked in Spoolman gets a bare lane — "a spool is here, identity unknown" — rather than the
+> factory material. That is the trade: real spools from your own library, or factory guesses.
+
+### 5. Check it reads
+
+With a spool in lane1, turn the spool by hand while this runs:
+
+```
+ACE_READ_UID LANE=lane1 APPLY=0 SECONDS=15
+```
+
+`APPLY=0` only shows you the UID and changes nothing. If a UID comes back, the cable, firmware and
+reader are all good, and the rest is Spoolman. If nothing comes back in 15 seconds of hand-turning,
+stop here and fix that before looking at inserts — see Troubleshooting.
+
+Then insert a spool whose tag you have linked. The console should say one line:
+
+```
+lane1: tag 53F3DF82520001 = spool 107
+```
+
+## Options
+
+```ini
+[AFC_ACE2_uid]
+#stage_read: True              # read across the insert's staging feed - the read that matters
+#stage_parked_seconds: 0.5     # poll before any motion, in case the tag is already on the antenna
+#stage_speed: 25               # mm/s for the scan feed
+#stage_poll_interval: 0.1      # how often the reader is polled while the scan feeds
+#read_on_insert: True          # also try a read after a mid-print insert, at rest
+#insert_read_seconds: 4        # keep polling this long after the ACE goes idle
+#poll_interval: 0.3            # reader polls for the at-rest read
+
+# Rarely worth changing:
+#insert_idle_timeout: 90       # seconds to wait for the ACE to finish its own cycle first
+#stage_rate_factor: 0.4        # assumed worst-case fraction of commanded feed speed
+#stage_timeout_margin: 20      # seconds of slack on the scan's time bound
+#stage_progress_interval: 2.0  # how often the scan checks the slot's fed counter
+#reg_timeout: 0.8              # seconds to wait for one reader register command
+#firmware_match: AFC           # get_info firmware string that has the reader commands
+```
+
+`stage_read` is the one that matters. With it off you only get the at-rest read, which usually misses
+— the tag is on a spool that has stopped wherever it stopped.
+
+Lower `stage_poll_interval` reads faster (one run measured 3.4 attempts a second against 2.5), but
+0.1 is the rate every successful read so far was measured at, so that is where the default sits.
+
+## Commands and status
+
+```
+ACE_READ_UID LANE=<lane> [SECONDS=<0-60>] [APPLY=<0|1>]
+```
+
+Reads now. `SECONDS` keeps the reader polling so you can turn the spool by hand until its tag faces
+the reader. `APPLY=0` shows the UID without setting anything. The unit has to be idle.
+
+For macros and other tools:
+
+```
+printer["AFC_ACE2_uid"].lanes.lane1.uid
+printer["AFC_ACE2_uid"].lanes.lane1.spool_id
+```
+
+## Troubleshooting
+
+Every message below is on the console, and `AFC.log` always has more. Turn on `[AFC] debug: True`
+to see the per-scan numbers (`lane1: read 740mm into the 740mm staging feed [...]`) on the console
+as well — that line is in the log either way.
+
+| What you see | What it means |
+|---|---|
+| Nothing at all, no messages | The firmware is not the patched one, or the module is not loaded. Check for `AFCACE2PRO` in the device info, and that `[AFC_ACE2_uid]` is in a config the printer actually reads. |
+| `no tag answered across 740mm of staging` | The spool turned a full sweep with the reader polling and nothing of ours replied. Usually a spool with no tag, or a tag that is dead or not where the reader can see it. The lane is cleared to "identity unknown" rather than left showing the previous spool. |
+| `tag <uid> is not linked to a spool in Spoolman` | The read worked. Link that UID to a spool in Spoolman. |
+| `tag <uid>, Spoolman has no tag API` | Spoolman is older than 0.27. |
+| `tag <uid>, Spoolman not reachable` | Moonraker could not reach Spoolman. The lane is left alone. |
+| `tag <uid> is linked to filament <n> in Spoolman` | The tag is linked to a *filament*, not a spool. This module only sets spools. |
+| `tag <uid> = spool <n>, but <lane> has it loaded` | Two lanes would end up with the same spool. Nothing is changed; fix it in Spoolman or eject the other lane. |
+| `two tags answered at once` | Both spools on a shared reader replied together and neither can be told apart. Nothing is changed, deliberately — a wrong spool is worse than no spool. |
+| `tag not read during staging, the reader is busy` | Two inserts overlapped. Re-insert. |
+| Reads only when you turn it by hand, never on insert | `skip_factory_autostage` is probably still `False`, so the staging feed is too short to turn the spool past the reader. |
+
+Each reader serves two bays — lanes 1+2 share one, lanes 3+4 share the other. A tag answering is not
+proof of which of the pair it came from, so the module halts tags it has seen on the other bay and
+reads again. See the limitations below.
+
+## Known defects and limitations
+
+**The top of `klippy/extras/AFC_ACE2_uid.py` carries the full, current list** — what is broken, what
+has never been tested on hardware, and what works but not for the reason it was built. Read it before
+trusting a read. The three worth knowing here:
+
+- **A tag that answers before the spool moves cannot be attributed to a bay, and is applied anyway.**
+  On a shared reader this has set two lanes to each other's spools. The guards against it all depend
+  on having read the neighbour's tag before, so a first insert on a fresh pair is unguarded. Not
+  fixed.
+- **An insert sometimes feeds its whole allowance without reaching the head switch.** Intermittent,
+  not understood.
+- **Two tags at equal strength are never resolved,** only detected.
+
+Reads during a print are allowed, for refills. The identify stays off either way, since
+`skip_factory_autostage` turned it off permanently.
+
+## Credits
+
+The reader driver is the UID part of `AFC_rfid_readers.py` and the register link of
+`AFC_ACE2_rfid.py` from J0eB0l's AFC-Klipper-Add-On fork (BridgeBox branches, GPLv3). The firmware
+patch is J0eB0l's as well, merged into AFC by jimmyjon711. Several constants — the move cap, the
+stop-feed retry ladder, the two-clean-frames rule — come from multiACE's `ace_rc522.py` on the same
+hardware, and are credited in the code where they are used.
