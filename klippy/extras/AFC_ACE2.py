@@ -1330,9 +1330,15 @@ class afcACE2(afcACE):
         state = "off" if self.skip_factory_autostage else "on"
         try:
             self._ace.set_identify(not self.skip_factory_autostage)
-            self.logger.info(f"ACE2 {self.name}: factory identify {state} for every slot")
+            # Both at debug: the identify state is configured by hand through
+            # skip_factory_autostage, so announcing it on every connect - and
+            # banner-ing the caveat through the AFC message queue - is noise
+            # about an intended state. AFC_logger.debug still writes both to
+            # AFC.log on every connect, and `[AFC] debug: True` brings them back
+            # to the console.
+            self.logger.debug(f"ACE2 {self.name}: factory identify {state} for every slot")
             if self.skip_factory_autostage:
-                self.logger.warning(
+                self.logger.debug(
                     f"ACE2 {self.name}: factory identify off; the ACE may keep the "
                     "previous spool's cached RFID data after a spool swap")
         except Exception as e:
