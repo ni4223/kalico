@@ -1079,6 +1079,19 @@ class LaneTests(unittest.TestCase):
         self.assertEqual(m.reactor.callbacks, [])
 
 
+#: What `build(stage=True)`'s geometry makes AFC stage: stage_initial_dist 330
+#: + dist_hub 60 + bowden 410 - load_approach_length 50.
+STAGING_MM = 750.0
+#: ...and how much of that the scan itself feeds, under the default
+#: `stage_scan_dist` of 700. The read needs one spool revolution, not the
+#: bowden's length, so the scan stops there and the last 50mm is AFC's to stage
+#: at `feed_speed`. Every assertion that says SCAN_MM is about the scan's own
+#: move; the ones that say STAGING_MM are about the distance AFC was going to
+#: feed either way, which is what centring borrows from and what a second
+#: staging hook is credited out of.
+SCAN_MM = 700.0
+
+
 def ctx_for(unit):
     """The context AFC_ACE._feed_to_hub_probing sends with the hook."""
     return {'active': False, 'done': False, 'initial': unit.stage_initial_dist,
@@ -1102,13 +1115,68 @@ class StageReadTests(unittest.TestCase):
         handler(afc.lanes['lane1'], ctx_for(unit))
 
     def test_the_scan_budget_is_the_whole_staging_feed_not_dist_hub(self):
+        """Uncapped, the scan feed is AFC's whole staging distance:
+        stage_initial_dist + dist_hub + bowden - load_approach_length, never
+        J0eB0l's initial + dist_hub (390mm here, 60mm without it)."""
         for bowden, budget in ((410., 750.), (400., 740.), (440., 780.)):
             with self.subTest(bowden=bowden):
-                m, unit, afc, conn, chips = build(stage=True, bowden=bowden)
+                m, unit, afc, conn, chips = build(stage=True, bowden=bowden,
+                                                  stage_scan_dist=0.0)
                 self.probe(m, afc, unit)
-                # stage_initial_dist + dist_hub + bowden - load_approach_length,
-                # never J0eB0l's initial + dist_hub (390mm here, 60 without it)
                 self.assertEqual(conn.feeds, [(0, budget, 25.0)])
+
+    def test_the_scan_stops_at_one_spool_revolution_however_long_the_bowden_is(self):
+        """A read needs the spool to turn once (314-628mm, finding 12); the
+        staging distance is a property of the bowden. Tying the scan to the
+        staging distance is what made a 2m bowden mean 2340mm at 25mm/s - 94
+        seconds of slow feed, four or five revolutions, and 94 seconds in which
+        AFC can re-enter the staging it is still waiting on."""
+        for bowden, budget in ((410., 750.), (2000., 2340.)):
+            with self.subTest(bowden=bowden):
+                m, unit, afc, conn, chips = build(stage=True, bowden=bowden)
+                ctx = self.probe(m, afc, unit)
+                # One revolution's worth, not the bowden's worth
+                self.assertEqual(conn.feeds, [(0, SCAN_MM, 25.0)])
+                self.assertGreater(SCAN_MM, mod.SPOOL_REVOLUTION_MM)
+                # ...and the rest is handed back, for AFC to stage at feed_speed
+                self.assertEqual(ctx['fed'], SCAN_MM)
+                self.assertTrue(ctx['done'])
+                self.assertTrue(any(f'the other {budget - SCAN_MM:.0f}mm' in msg
+                                    for _l, msg in afc.logger.lines), afc.logger.lines)
+
+    def test_a_staging_shorter_than_the_cap_is_scanned_whole(self):
+        """The cap is a ceiling, not a target: a bowden that stages less than
+        one revolution still gets every mm of it scanned."""
+        m, unit, afc, conn, chips = build(stage=True, bowden=100.0)
+        self.probe(m, afc, unit)                           # 330 + 60 + 100 - 50
+        self.assertEqual(conn.feeds, [(0, 440.0, 25.0)])
+
+    def test_an_uncapped_scan_of_a_long_bowden_is_refused_as_one_move(self):
+        """`stage_scan_dist=0` is the old behaviour, and on a 2m bowden the old
+        behaviour cannot run at all: 2340mm as a single move is past
+        MOVE_MAX_MM, so the move guard refuses it and the whole staging goes
+        back to AFC unscanned. The cap is what makes a long bowden readable."""
+        m, unit, afc, conn, chips = build(stage=True, bowden=2000.0, stage_scan_dist=0.0)
+        ctx = self.probe(m, afc, unit)
+        self.assertEqual(conn.feeds, [])
+        self.assertEqual(ctx['fed'], 0.0)
+        self.assertTrue(any(lvl == 'error' and 'refusing a 2340mm feed' in msg
+                            for lvl, msg in afc.logger.lines), afc.logger.lines)
+
+    def test_a_scan_too_short_to_turn_the_spool_once_cannot_call_a_lane_bare(self):
+        """`swept` is the claim that a tag of ours would have faced the antenna.
+        Under one revolution the tag can simply have stayed on the far side the
+        whole way, so the lane is left as it was and the log says why - the read
+        attempt is still worth making, the verdict is not."""
+        m, unit, afc, conn, chips = build(stage=True, stage_scan_dist=300.0)
+        lane = afc.lanes['lane1']
+        lane.spool_id = 11
+        ctx = self.probe(m, afc, unit)
+        self.assertEqual(conn.feeds, [(0, 300.0, 25.0)])
+        self.assertEqual(ctx['fed'], 300.0)
+        self.assertEqual(lane.spool_id, 11)                # not cleared
+        self.assertTrue(any('under one spool revolution' in msg
+                            for _l, msg in afc.logger.lines), afc.logger.lines)
 
     def test_a_parked_tag_costs_no_motion_at_all(self):
         m, unit, afc, conn, chips = build([Tag(NTAG)], spools={NTAG: 7}, stage=True)
@@ -1122,23 +1190,23 @@ class StageReadTests(unittest.TestCase):
         m, unit, afc, conn, chips = build(spools={NTAG: 7}, stage=True,
                                           pending=(8.0, Tag(NTAG)))
         ctx = self.probe(m, afc, unit)
-        self.assertEqual(conn.feeds, [(0, 750.0, 25.0)])
+        self.assertEqual(conn.feeds, [(0, SCAN_MM, 25.0)])
         self.assertEqual(conn.stopped, [0])
         self.assertEqual(afc.lanes['lane1'].spool_id, 7)
         # AFC stages initial + dist_hub - fed next, so a credit it cannot check
         # has to be a real measurement inside the budget
         self.assertTrue(ctx['done'])
         self.assertGreater(ctx['fed'], 0.0)
-        self.assertLessEqual(ctx['fed'], 750.0)
+        self.assertLessEqual(ctx['fed'], STAGING_MM)
         self.assertEqual(unit._slot_inventory[0]['uid'], NTAG)
 
     def test_a_miss_feeds_the_whole_budget_and_says_the_lane_is_bare(self):
         m, unit, afc, conn, chips = build(stage=True)
         ctx = self.probe(m, afc, unit)
-        self.assertEqual(ctx['fed'], 750.0)
+        self.assertEqual(ctx['fed'], SCAN_MM)
         self.assertTrue(ctx['done'])
         self.assertIsNone(afc.lanes['lane1'].spool_id)
-        self.assertEqual(unit.waited_feeds, [(0, 750.0, 25.0)])
+        self.assertEqual(unit.waited_feeds, [(0, SCAN_MM, 25.0)])
         self.assertTrue(any('no tag answered' in msg and 'lane left bare' in msg
                             for _lvl, msg in afc.logger.lines), afc.logger.lines)
 
@@ -1167,7 +1235,7 @@ class StageReadTests(unittest.TestCase):
         m._feed_info = lambda unit, slot: None
         ctx = self.probe(m, afc, unit)
         self.assertGreater(ctx['fed'], 0.0)
-        self.assertLessEqual(ctx['fed'], 750.0)
+        self.assertLessEqual(ctx['fed'], STAGING_MM)
         self.assertTrue(any(lvl == 'warning' and 'over-states' in msg
                             for lvl, msg in afc.logger.lines), afc.logger.lines)
 
@@ -1218,7 +1286,7 @@ class StageReadTests(unittest.TestCase):
                                           stage=True, pending=(8.0, Tag(CLASSIC)))
         afc.lanes['lane2'].spool_id = 7                      # the neighbour holds it, loaded
         ctx = self.probe(m, afc, unit)
-        self.assertEqual(conn.feeds, [(0, 750.0, 25.0)])
+        self.assertEqual(conn.feeds, [(0, SCAN_MM, 25.0)])
         self.assertEqual(afc.lanes['lane1'].spool_id, 9)     # its own, not the neighbour's
         self.assertEqual(afc.lanes['lane2'].spool_id, 7)
         self.assertEqual(unit._slot_inventory[0]['uid'], CLASSIC)
@@ -1350,7 +1418,7 @@ class StageReadTests(unittest.TestCase):
         self.assertTrue(ctx['done'])
         self.assertAlmostEqual(ctx['fed'], conn.fed_total[0], places=3)
         self.assertGreater(ctx['fed'], 0.0)
-        self.assertLess(ctx['fed'], 750.0)
+        self.assertLess(ctx['fed'], SCAN_MM)
 
     def drop_one_write_mid_scan(self, conn):
         """Lose the reply to the first register write once the feed is running.
@@ -1435,7 +1503,7 @@ class StageReadTests(unittest.TestCase):
         conn.drop_reply = lambda n, method, reg: (method == 'mfrc522_reg_write'
                                                   and reg == mod.BitFramingReg)
         ctx = self.probe(m, afc, unit)
-        self.assertEqual(conn.feeds, [(0, 750.0, 25.0)])
+        self.assertEqual(conn.feeds, [(0, SCAN_MM, 25.0)])
         # once for the parked poll, once for the scan across the feed
         self.assertEqual(m._stat_recoveries, 2 * (mod.MAX_REG_TIMEOUT_RECOVERIES + 1))
         self.assertTrue(ctx['done'])
@@ -1450,7 +1518,7 @@ class StageReadTests(unittest.TestCase):
         """
         m, unit, afc, conn, chips = build(stage=True)
         ctx = self.probe(m, afc, unit)
-        self.assertEqual(ctx['fed'], 750.0)
+        self.assertEqual(ctx['fed'], SCAN_MM)
         # 750mm at 25mm/s runs 30s, and three stalled 2s checks follow it
         self.assertGreater(m.reactor.now, 29.0)
         self.assertLess(m.reactor.now, 40.0)
@@ -1473,7 +1541,7 @@ class StageReadTests(unittest.TestCase):
         ctx = self.probe(m, afc, unit)
         # Guessing low would push filament past the head switch; short staging
         # only costs the stepped approach or a wind-back
-        self.assertEqual(ctx['fed'], 750.0)
+        self.assertEqual(ctx['fed'], SCAN_MM)
         self.assertTrue(ctx['done'])
 
 
@@ -1508,7 +1576,7 @@ class BrakeTests(unittest.TestCase):
         self.assertEqual(conn.stop_calls, [('sync', 0)] * 3)
         self.assertEqual(conn.stopped, [0])
         # It stopped in the end, so the measured credit stands
-        self.assertLess(ctx['fed'], 750.0)
+        self.assertLess(ctx['fed'], SCAN_MM)
         self.assertTrue(any('accepted on try 3' in msg for _l, msg in afc.logger.lines),
                         afc.logger.lines)
 
@@ -1520,7 +1588,7 @@ class BrakeTests(unittest.TestCase):
         # The unit is free to run the rest of the commanded feed, so measuring
         # what it had done would under-state the staging - the direction that
         # pushes filament past the head switch
-        self.assertEqual(ctx['fed'], 750.0)
+        self.assertEqual(ctx['fed'], SCAN_MM)
         self.assertTrue(any(lvl == 'warning' and 'may still be running' in msg
                             for lvl, msg in afc.logger.lines), afc.logger.lines)
         self.assertTrue(any('NOT accepted' in msg for _l, msg in afc.logger.lines),
@@ -1559,7 +1627,7 @@ class BrakeTests(unittest.TestCase):
         ctx = self.probe(m, afc, unit)
         self.assertTrue(any('accepted on try 1' in msg for _l, msg in afc.logger.lines),
                         afc.logger.lines)
-        self.assertEqual(ctx['fed'], 750.0)
+        self.assertEqual(ctx['fed'], SCAN_MM)
         self.assertTrue(any(lvl == 'warning' and 'past an accepted stop' in msg
                             for lvl, msg in afc.logger.lines), afc.logger.lines)
 
@@ -1568,7 +1636,7 @@ class BrakeTests(unittest.TestCase):
         # §19.5): 0mm after the stop, so the slip rule never fires.
         m, unit, afc, conn, chips = self.read_mid_feed()
         ctx = self.probe(m, afc, unit)
-        self.assertLess(ctx['fed'], 750.0)
+        self.assertLess(ctx['fed'], SCAN_MM)
         self.assertFalse(any('past an accepted stop' in msg
                              for _l, msg in afc.logger.lines), afc.logger.lines)
 
@@ -1579,7 +1647,7 @@ class BrakeTests(unittest.TestCase):
         self.assertTrue(any('at the' in msg and 'cap' in msg
                             for _l, msg in afc.logger.lines), afc.logger.lines)
         # Still moving at the cap is the same risk as a refused stop
-        self.assertEqual(ctx['fed'], 750.0)
+        self.assertEqual(ctx['fed'], SCAN_MM)
 
     def test_the_settle_waits_for_stillness_not_a_fixed_pause(self):
         m, unit, afc, conn, chips = self.read_mid_feed()
@@ -1691,8 +1759,8 @@ class StagingCreditTests(unittest.TestCase):
         m, unit, afc, conn, chips = build(stage=True)
         m._feed_info = lambda unit_, slot: (10.0, 0.0)
         ctx = self.probe(m, afc, unit)
-        self.assertEqual(unit.waited_feeds, [(0, 750.0, 25.0)])
-        self.assertEqual(ctx['fed'], 750.0)
+        self.assertEqual(unit.waited_feeds, [(0, SCAN_MM, 25.0)])
+        self.assertEqual(ctx['fed'], SCAN_MM)
         self.assertTrue(ctx['done'])
 
     def test_a_feed_the_unit_never_confirmed_still_credits_the_budget(self):
@@ -1703,7 +1771,7 @@ class StagingCreditTests(unittest.TestCase):
         m, unit, afc, conn, chips = build(stage=True)
         unit._wait_for_feed_complete = lambda *a, **kw: False
         ctx = self.probe(m, afc, unit)
-        self.assertEqual(ctx['fed'], 750.0)
+        self.assertEqual(ctx['fed'], SCAN_MM)
         self.assertTrue(any('did NOT confirm' in msg for _l, msg in afc.logger.lines),
                         afc.logger.lines)
 
@@ -1749,7 +1817,7 @@ class StagingCreditTests(unittest.TestCase):
             return out
         m._wait_motion_settled = reset_under_us
         ctx = self.probe(m, afc, unit)
-        self.assertEqual(ctx['fed'], 750.0)
+        self.assertEqual(ctx['fed'], SCAN_MM)
         self.assertTrue(any(lvl == 'warning' and 'went backwards' in msg
                             for lvl, msg in afc.logger.lines), afc.logger.lines)
 
@@ -1998,7 +2066,7 @@ class BareLaneClearTests(unittest.TestCase):
         m._slot_uid[(unit.name, 1)] = NTAG
         ctx = self.insert(m, afc, unit)
         lane = afc.lanes['lane1']
-        self.assertEqual(ctx['fed'], 750.0)                   # the whole budget
+        self.assertEqual(ctx['fed'], SCAN_MM)                   # the whole budget
         self.assertIsNone(lane.spool_id)
         self.assertEqual(lane.color, '#000000')
         self.assertEqual(lane.spool_vendor, '')
@@ -2023,8 +2091,8 @@ class BareLaneClearTests(unittest.TestCase):
         lane = afc.lanes['lane1']
         afc.lanes['lane2'].spool_id = 7                     # the neighbour holds it, loaded
         ctx = self.insert(m, afc, unit)
-        self.assertEqual(conn.feeds, [(0, 750.0, 25.0)])    # it looked, all 750mm of it
-        self.assertEqual(ctx['fed'], 750.0)
+        self.assertEqual(conn.feeds, [(0, SCAN_MM, 25.0)])    # it looked, all 750mm of it
+        self.assertEqual(ctx['fed'], SCAN_MM)
         self.assertIsNone(lane.spool_id)
         self.assertEqual(lane.color, '#000000')
         self.assertEqual(lane.spool_vendor, '')
@@ -2153,26 +2221,79 @@ class ReentrantStagingTests(unittest.TestCase):
     `afc_ace:stage_probe_begin` can land mid-scan. It happened on the printer:
     an eject followed by AFC's own `_sync_slot_states` re-stage (PLAN §19.9)."""
 
-    def reenter_during_brake(self, m, afc, unit, lane='lane1'):
-        """Fire the staging hook again from inside the running scan's brake."""
+    def reenter_during_brake(self, m, afc, unit, lane='lane1', again=None):
+        """Fire the staging hook again from inside the running scan's brake.
+
+        `again` is the lane the second hook names, which is `lane` itself unless
+        a test says otherwise. Returns the first hook's ctx, the second hook's
+        return value, and the second hook's ctx - the one AFC would read to
+        decide how much more to feed."""
         real_brake = m._brake
         fired = []
+        second = ctx_for(unit)
 
         def brake(*a, **kw):
-            fired.append(m._handle_stage_probe(afc.lanes[lane], ctx_for(unit)))
+            fired.append(m._handle_stage_probe(afc.lanes[again or lane], second))
             return real_brake(*a, **kw)
 
         m._brake = brake
         ctx = ctx_for(unit)
         m._handle_stage_probe(afc.lanes[lane], ctx)
-        return ctx, fired
+        return ctx, fired, second
 
-    def test_the_second_scan_is_turned_away_by_the_busy_guard(self):
+    def test_the_second_staging_of_the_same_lane_is_credited_the_whole_distance(self):
+        """The 2026-12-22 08:55 crash. AFC gates `_stage_to_toolhead` on
+        `lane.loaded_to_hub`, which it sets only once staging *returns*, so a
+        staging that takes as long as a scan gets re-entered - the printer did
+        it 36 seconds into an 855mm no-tag scan. The second hook was credited
+        0mm, so AFC staged the whole 855mm again at feed_speed on top of a feed
+        still in flight: ~1710mm went in, nothing watches the head switch during
+        a staging move, and the strand hit the toolhead.
+
+        The scan already in flight and the AFC flow it belongs to deliver
+        exactly one staging distance between them, braked early or fed in full,
+        so the second staging owes nothing and is credited out in full."""
         m, unit, afc, conn, chips = build(spools={NTAG: 7}, stage=True,
                                           pending=(8.0, Tag(NTAG)))
-        self.reenter_during_brake(m, afc, unit)
-        # Proves the re-entry really landed; without this the test below could
-        # pass without ever exercising the overlap
+        _ctx, _fired, second = self.reenter_during_brake(m, afc, unit)
+        self.assertEqual(second['fed'], STAGING_MM)
+        self.assertTrue(second['done'])
+        self.assertTrue(any(lvl == 'warning' and 'feed in flight' in msg
+                            for lvl, msg in afc.logger.lines), afc.logger.lines)
+
+    def test_a_hook_landing_in_the_closing_brake_is_still_turned_away(self):
+        """The lock and the credit are given up *after* the feed is closed off,
+        not before. The scan that broke mid-feed brakes from its `finally`, and
+        that brake waits on the slot - so it yields, and a hook landing in the
+        yield would otherwise find a free reader and command a second budget
+        into a slot that is still moving."""
+        m, unit, afc, conn, chips = build(spools={NTAG: 7}, stage=True,
+                                          pending=(8.0, Tag(NTAG)))
+        original = m._poll_for_uid
+        polls = []
+
+        def once(*a, **kw):
+            polls.append(1)
+            if len(polls) > 1:
+                raise IOError('reader fell off the bus')
+            return original(*a, **kw)
+        m._poll_for_uid = once
+        _ctx, _fired, second = self.reenter_during_brake(m, afc, unit)
+        # The scan died with the feed running, so the brake it hit was the one
+        # in `finally` - and the hook that landed in it was still credited
+        self.assertEqual(second['fed'], STAGING_MM)
+        self.assertTrue(second['done'])
+        self.assertEqual(len(conn.feeds), 1, conn.feeds)
+
+    def test_the_sibling_lane_on_the_shared_reader_is_told_the_reader_is_busy(self):
+        """The other half of the guard: reader 0 is slots 0 and 1, so a staging
+        of lane2 lands on a reader lane1's scan owns. Nothing of lane2's has
+        been fed, so there is nothing to credit - it just does not get a read."""
+        m, unit, afc, conn, chips = build(spools={NTAG: 7}, stage=True,
+                                          pending=(8.0, Tag(NTAG)))
+        _ctx, _fired, second = self.reenter_during_brake(m, afc, unit, again='lane2')
+        self.assertEqual(second['fed'], 0.0)
+        self.assertFalse(second['done'])
         self.assertTrue(any('the reader is busy with another read' in msg
                             for _lvl, msg in afc.logger.lines), afc.logger.lines)
 
@@ -2188,14 +2309,14 @@ class ReentrantStagingTests(unittest.TestCase):
         # console line, and the debug line AFC.log keeps either way.
         self.assertTrue(any(lvl == 'info' and 'spool 7' in msg
                             for lvl, msg in afc.logger.lines), afc.logger.lines)
-        line = next(msg for _lvl, msg in afc.logger.lines if 'staging feed [' in msg)
+        line = next(msg for _lvl, msg in afc.logger.lines if 'scan feed [' in msg)
         self.assertNotIn('0 read attempts in 0.00s', line)
         self.assertGreater(m._stat_attempts, 0)
 
-    def test_the_turned_away_scan_feeds_nothing_and_credits_nothing(self):
+    def test_the_turned_away_scan_commands_no_feed_of_its_own(self):
         m, unit, afc, conn, chips = build(spools={NTAG: 7}, stage=True,
                                           pending=(8.0, Tag(NTAG)))
-        _ctx, fired = self.reenter_during_brake(m, afc, unit)
+        _ctx, fired, _second = self.reenter_during_brake(m, afc, unit)
         # One feed and one stop for the whole insert, not two of each: a second
         # budget commanded on top of the one being braked is the damaging
         # version of this bug. Note the guard is not the only thing holding
@@ -2322,7 +2443,7 @@ class CentringTests(unittest.TestCase):
     def test_a_clean_position_confirms_the_uid_and_moves_nothing(self):
         m, unit, afc, conn, chips = self.read_mid_feed(Tag(NTAG))
         self.probe(m, afc, unit)
-        self.assertEqual(conn.feeds, [(0, 750.0, 25.0)])      # the scan feed, no steps
+        self.assertEqual(conn.feeds, [(0, SCAN_MM, 25.0)])      # the scan feed, no steps
         self.assertTrue(any('centre - clean' in msg and 'UID confirmed against page 0' in msg
                             for _l, msg in afc.logger.lines), afc.logger.lines)
         self.assertEqual(afc.lanes['lane1'].spool_id, 7)
@@ -2348,7 +2469,7 @@ class CentringTests(unittest.TestCase):
         # Forward only: a rollback unloaded the spool on multiACE's hardware
         self.assertTrue(all(f[1] > 0 for f in conn.feeds), conn.feeds)
         self.assertEqual(afc.lanes['lane1'].spool_id, 7)
-        self.assertLessEqual(ctx['fed'], 750.0)
+        self.assertLessEqual(ctx['fed'], STAGING_MM)
 
     def fed(self, conn):
         return conn.fed_total[0]
@@ -2376,7 +2497,7 @@ class CentringTests(unittest.TestCase):
         Stepping would cost 40mm and eight probes on every insert for nothing."""
         m, unit, afc, conn, chips = self.read_mid_feed(Tag(CLASSIC, supports_read=False))
         self.probe(m, afc, unit)
-        self.assertEqual(conn.feeds, [(0, 750.0, 25.0)])
+        self.assertEqual(conn.feeds, [(0, SCAN_MM, 25.0)])
         line = [msg for _l, msg in afc.logger.lines if 'centre -' in msg]
         self.assertEqual(len(line), 1, afc.logger.lines)
         self.assertIn('unsupported', line[0])
@@ -2397,11 +2518,17 @@ class CentringTests(unittest.TestCase):
 
     def test_centring_never_borrows_more_than_the_staging_budget_has_left(self):
         """The steps are free only because the budget was going to be fed
-        anyway. With none left they are real extra filament, so they stop."""
-        m, unit, afc, conn, chips = self.read_mid_feed(Tag(NTAG, readable=lambda: False))
+        anyway. With none left they are real extra filament, so they stop.
+
+        `stage_scan_dist=0` so the scan owns the whole staging distance: under
+        the default cap the credited lot is only the scan's own 700mm and the
+        50mm AFC still has to stage is headroom the steps may legitimately use.
+        """
+        m, unit, afc, conn, chips = self.read_mid_feed(Tag(NTAG, readable=lambda: False),
+                                                       stage_scan_dist=0.0)
         conn.stop_lag = 600.0            # still moving at the cap: credit is the lot
         ctx = self.probe(m, afc, unit)
-        self.assertEqual(ctx['fed'], 750.0)
+        self.assertEqual(ctx['fed'], STAGING_MM)
         self.assertEqual([f for f in conn.feeds if f[1] == mod.CENTRE_STEP_MM], [])
         self.assertTrue(any('no staging distance left' in msg
                             for _l, msg in afc.logger.lines), afc.logger.lines)
@@ -2466,7 +2593,7 @@ class CentringTests(unittest.TestCase):
         self.assertFalse([msg for _l, msg in afc.logger.lines if 'DISAGREES' in msg],
                          afc.logger.lines)
         # ...and no step was chased on a verdict that belonged to another tag
-        self.assertEqual(conn.feeds, [(0, 750.0, 25.0)])
+        self.assertEqual(conn.feeds, [(0, SCAN_MM, 25.0)])
 
     def test_the_probe_costs_the_neighbour_one_wake_at_most(self):
         """The probe is the one place a WUPA is still earned: a tag the read
@@ -2526,6 +2653,27 @@ class ConsoleNoiseTests(unittest.TestCase):
     def read_mid_feed(self, tag, **kw):
         return build(spools={NTAG: 7, CLASSIC: 9}, stage=True, pending=(8.0, tag), **kw)
 
+    def test_a_scan_that_raises_puts_one_line_on_the_console_not_a_traceback(self):
+        """The printer, 2026-12-22 09:36: the reader exhausted its five register
+        timeout recoveries, the exception reached `_handle_stage_probe`, and
+        **34 lines of Python traceback** went to the operator's screen. The
+        console gets the cause in one line; the stack goes to debug, which
+        AFC.log keeps either way. What it costs is a tag read and nothing else -
+        the credit is settled in `_stage_scan`'s `finally` before this runs."""
+        m, unit, afc, conn, chips = build(stage=True)
+        m._stage_scan = lambda *a, **kw: (_ for _ in ()).throw(
+            mod.ACETimeoutError("ACE2 command 'mfrc522_reg_write' timed out after 0.8s"))
+        self.probe(m, afc, unit)
+        errors = self.at(afc, 'error')
+        self.assertEqual(len(errors), 1, afc.logger.lines)
+        self.assertEqual(errors[0].count('\n'), 0, errors[0])
+        self.assertIn('letting AFC finish the insert', errors[0])
+        self.assertIn('timed out after 0.8s', errors[0])     # the cause, not just "failed"
+        self.assertNotIn('Traceback', errors[0])
+        # ...and the stack is still recorded, just not on the console
+        self.assertTrue(any('Traceback' in msg for msg in self.at(afc, 'debug')),
+                        afc.logger.lines)
+
     def test_a_clean_staged_read_leaves_exactly_one_console_line(self):
         m, unit, afc, conn, chips = self.read_mid_feed(Tag(NTAG))
         self.probe(m, afc, unit)
@@ -2543,7 +2691,7 @@ class ConsoleNoiseTests(unittest.TestCase):
         m, unit, afc, conn, chips = self.read_mid_feed(Tag(NTAG))
         self.probe(m, afc, unit)
         debug = self.at(afc, 'debug')
-        numbers = [msg for msg in debug if 'staging feed [' in msg]
+        numbers = [msg for msg in debug if 'scan feed [' in msg]
         self.assertEqual(len(numbers), 1, afc.logger.lines)
         self.assertIn('read attempts', numbers[0])
         self.assertIn('register timeouts', numbers[0])
@@ -2602,10 +2750,11 @@ class ConsoleNoiseTests(unittest.TestCase):
         bare = [msg for msg in self.at(afc, 'info') if 'lane left bare' in msg]
         self.assertEqual(len(bare), 1, afc.logger.lines)
         self.assertIn('no tag answered across', bare[0])
-        self.assertIn('750mm of staging', bare[0])
+        self.assertIn(f'{SCAN_MM:.0f}mm of staging', bare[0])
+        self.assertIn(f'scanned {SCAN_MM:.0f}mm of {STAGING_MM:.0f}mm', bare[0])
         # The stat block moved off it, but not out of the log
         self.assertNotIn('read attempts', bare[0])
-        self.assertTrue(any('staging feed [' in msg for msg in self.at(afc, 'debug')),
+        self.assertTrue(any('scan feed [' in msg for msg in self.at(afc, 'debug')),
                         afc.logger.lines)
 
     def test_a_brake_that_did_not_go_to_plan_stays_on_the_console(self):
