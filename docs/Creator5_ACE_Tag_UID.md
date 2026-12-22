@@ -167,6 +167,8 @@ as well — that line is in the log either way.
 | `tag <uid> = spool <n>, but <lane> has it loaded` | Two lanes would end up with the same spool. Nothing is changed; fix it in Spoolman or eject the other lane. |
 | `two tags answered at once` | Both spools on a shared reader replied together and neither can be told apart. Nothing is changed, deliberately — a wrong spool is worse than no spool. |
 | `tag not read during staging, the reader is busy` | Two inserts overlapped. Re-insert. |
+| `tag not read - the reader stopped answering …` | The ACE dropped register commands until the module gave the reader up (8 tries per scan), before the spool had turned far enough to say it has no tag — or before the slot counter could confirm how far it had. The lane keeps its data. Re-insert. If the reader is lost *past* a revolution, you see the normal `no tag answered` line instead. |
+| `tag read during staging failed (…)` | Something else went wrong in the read. The insert carries on and nothing is damaged; `AFC.log` has the details. Re-insert. |
 | Reads only when you turn it by hand, never on insert | `skip_factory_autostage` is probably still `False`, so the staging feed is too short to turn the spool past the reader. |
 
 Each reader serves two bays — lanes 1+2 share one, lanes 3+4 share the other. A tag answering is not

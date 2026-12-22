@@ -116,6 +116,14 @@
 #    turn it off. Nothing is broken by that, but it is the obvious thing to make
 #    optional.
 #
+# LIMITS OF A NO-TAG VERDICT
+#
+# 10. Each register-timeout recovery leaves the reader deaf for about a second,
+#     10-25mm of feed. A no-tag verdict across a scan that needed recoveries has
+#     those gaps in it, and so does one where the reader was lost past one spool
+#     revolution, which counts as the sweep. A tag that passed during a gap is
+#     missed, and its lane is cleared as tagless.
+#
 # This file may be distributed under the terms of the GNU GPLv3 license.
 from __future__ import annotations
 
@@ -180,10 +188,11 @@ REG_READ_RETRIES = 1
 #: Register timeouts one poll recovers from before it gives the reader up for
 #: lost. A recovery costs a reset, the field guard and the attempt that was
 #: dropped; a chip that is really gone swallows every command for reg_timeout
-#: seconds each, so this is deliberately small - and at ~0.8s per swallowed
-#: command it still spans several seconds, which is what a stall needs outlasting
-#: (the one stall whose length the logs bound is 3.0s).
-MAX_REG_TIMEOUT_RECOVERIES = 5
+#: seconds each, so this stays bounded - at ~0.8s per swallowed command it
+#: spans several seconds, which is what a stall needs outlasting (the one stall
+#: whose length the logs bound is 3.0s). 8, not 5: on 2026-12-22 a scan used all
+#: five on scattered drops, then lost the reader 698mm into a 700mm feed.
+MAX_REG_TIMEOUT_RECOVERIES = 8
 #: Resends of the *feed stop*, and the pause between them. `stop_feed_filament`
 #: is the only brake on a commanded feed - the ACE runs a fixed length and the
 #: host stops it early - and the unit can refuse it while it is busy. Cart's
@@ -1881,9 +1890,12 @@ class AFC_ACE2_uid:
             # nothing else, since the credit is settled in `_stage_scan`'s
             # `finally` before the exception gets here. `_log("debug", ...)`
             # still writes to AFC.log whatever `[AFC] debug` is set to, so
-            # nothing is lost by moving it there.
-            self._log("error", f"{lane.name}: tag read during staging failed ({e}), letting AFC "
-                      f"finish the insert [{self._stat_line()}]")
+            # nothing is lost by moving it there. A warning, not an error, for
+            # the same reason: the insert carries on and nothing is damaged. A
+            # reader lost mid-feed no longer comes here at all; `_stage_scan`
+            # turns that into a verdict of its own.
+            self._log("warning", f"{lane.name}: tag read during staging failed ({e}), letting "
+                      f"AFC finish the insert [{self._stat_line()}]")
             self._log("debug", f"{lane.name}: staging read traceback\n{traceback.format_exc()}")
 
     def _stage_scan(self, unit: Any, slot: int, lane: Any, ctx: Dict[str, Any]) -> None:
@@ -1955,9 +1967,14 @@ class AFC_ACE2_uid:
         fed = 0.0
         feeding = False
         start = 0.0
-        # Set only once the whole budget has been commanded and waited out; the
+        # Set only once the whole budget has been commanded and waited out, or
+        # the reader was lost after the counter had passed a revolution; the
         # bare-lane clear below turns on it
         swept = False
+        # The reader given up for lost during the feed, and how far the slot
+        # counter says the scan had fed by then (None when it did not say)
+        lost: Optional[ACETimeoutError] = None
+        polled: Optional[float] = None
         before: Optional[float] = None
         self._busy.add(reader_key)
         self._collided = False
@@ -2023,11 +2040,49 @@ class AFC_ACE2_uid:
                     # the poll, since the unit's real rate is not the commanded
                     # one and guessing it either cuts the sweep short or idles.
                     window = scan / (speed * self.stage_rate_factor) + self.stage_timeout_margin
-                    uid = self._poll_for_uid(mfrc, window, exclude, seen,
-                                             interval=self.stage_poll_interval,
-                                             give_up=self._feed_watch(unit, slot, ctx))
+                    try:
+                        uid = self._poll_for_uid(mfrc, window, exclude, seen,
+                                                 interval=self.stage_poll_interval,
+                                                 give_up=self._feed_watch(unit, slot, ctx))
+                    except ACETimeoutError as e:
+                        # The reader is gone (MAX_REG_TIMEOUT_RECOVERIES spent),
+                        # but the spool may already have turned past it. Handled
+                        # below rather than raised, so that case still gets a
+                        # verdict.
+                        lost = e
                     elapsed = self.reactor.monotonic() - start
-                    if uid is not None:
+                    if lost is not None:
+                        # How far the spool had turned while the reader was
+                        # still polling: the slot counter, read now, before the
+                        # brake adds its own coast. Only the counter earns the
+                        # sweep claim. The staging credit is biased high on
+                        # purpose, for the head switch, and a bare verdict needs
+                        # the opposite bias, so a time estimate never earns it.
+                        # Nor does a reading past what the commanded speed could
+                        # have fed in the time: that is the previous move's
+                        # number, which the counter holds until this one
+                        # overwrites it.
+                        at_loss = self._feed_length(unit, slot)
+                        if at_loss is not None and 0.0 <= at_loss <= min(elapsed * speed, scan):
+                            polled = at_loss
+                        swept = polled is not None and polled >= SPOOL_REVOLUTION_MM
+                        # Stop now: what is left of the feed would go past a
+                        # reader that is no longer polling, and AFC feeds the
+                        # remainder faster anyway. Credited exactly as a read
+                        # that brakes the feed is.
+                        settle = self._brake(unit, conn, slot, lane)
+                        feeding = False
+                        fed = self._measure_fed(unit, slot, before, elapsed, speed, scan,
+                                                lane, after=settle.get("after"))
+                        fed = self._credit_after_brake(settle, fed, scan, lane)
+                        self._log("debug", f"{lane.name}: the reader stopped answering "
+                                  + (f"{polled:.0f}mm into the {scan:.0f}mm scan feed"
+                                     if polled is not None else
+                                     "at an unmeasured point in the scan feed")
+                                  + f" ({lost}); "
+                                  + ("past one spool revolution, so it counts as a full sweep"
+                                     if swept else "not a full sweep, so no verdict"))
+                    elif uid is not None:
                         # Brake, then read the counter once the slot is really
                         # at rest - not at a fixed 0.5s after the stop, which
                         # is how an earlier build credited 223mm of a longer move.
@@ -2123,6 +2178,18 @@ class AFC_ACE2_uid:
             # A collision is the one full-sweep outcome that still clears
             # nothing: two tags answering at once means one of them may be ours,
             # unidentified.
+            #
+            # A reader lost mid-feed is a full sweep only when the slot counter
+            # had already passed a revolution (set above). Short of that it is
+            # "we got no answer", not "this spool has no tag".
+            if lost is not None and not swept:
+                where = (f"{polled:.0f}mm into the scan, under one spool revolution "
+                         f"({SPOOL_REVOLUTION_MM:.0f}mm)" if polled is not None else
+                         "at a point the slot counter could not confirm")
+                self._log("warning", f"{lane.name}: tag not read - the reader stopped answering "
+                          f"{where}, so the lane keeps its filament data")
+                self._log_scan_numbers(lane, fed, scan)
+                return
             cleared = swept and not self._collided and self._mark_bare(lane)
             if cleared:
                 # Now, not at `post_insert`: this is the moment the tagged path

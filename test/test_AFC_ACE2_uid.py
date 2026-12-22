@@ -6,6 +6,7 @@ import inspect
 import json
 import os
 import pathlib
+import re
 import struct
 import tempfile
 import types
@@ -1504,9 +1505,35 @@ class StageReadTests(unittest.TestCase):
         self.assertEqual(conn.feeds, [(0, SCAN_MM, 25.0)])
         # once for the parked poll, once for the scan across the feed
         self.assertEqual(m._stat_recoveries, 2 * (mod.MAX_REG_TIMEOUT_RECOVERIES + 1))
+        # Braked where the reader was lost and credited what the counter says,
+        # well short of a revolution - so a warning, no verdict, and no error
         self.assertTrue(ctx['done'])
-        self.assertTrue(any(lvl == 'error' and 'register timeouts' in msg
+        self.assertLess(ctx['fed'], mod.SPOOL_REVOLUTION_MM)
+        self.assertEqual(ctx['fed'], conn.counter(0))
+        self.assertTrue(any(lvl == 'warning' and 'stopped answering' in msg
                             for lvl, msg in afc.logger.lines), afc.logger.lines)
+        self.assertTrue(any(lvl == 'debug' and 'register timeouts' in msg
+                            for lvl, msg in afc.logger.lines), afc.logger.lines)
+        self.assertEqual([msg for lvl, msg in afc.logger.lines if lvl == 'error'], [])
+
+    def test_eight_dropped_commands_in_one_scan_still_read_the_tag(self):
+        """2026-12-22 17:56: five recoveries were spent on drops spread across
+        the feed and the sixth lost the reader 698mm in. The budget is eight."""
+        m, unit, afc, conn, chips = build(spools={NTAG: 7}, stage=True,
+                                          pending=(8.0, Tag(NTAG)))
+        dropped = []
+
+        def drop(n, method, reg):
+            if (method == 'mfrc522_reg_write' and reg == mod.BitFramingReg
+                    and conn.feeds and len(dropped) < 8):
+                dropped.append(n)
+                return True
+            return False
+        conn.drop_reply = drop
+        self.probe(m, afc, unit)
+        self.assertEqual(len(dropped), 8)
+        self.assertEqual(m._stat_recoveries, 8)
+        self.assertEqual(afc.lanes['lane1'].spool_id, 7)
 
     def test_the_poll_ends_when_the_slot_stops_feeding(self):
         """
@@ -2111,6 +2138,92 @@ class BareLaneClearTests(unittest.TestCase):
         self.assertTrue(any('two tags answered at once' in msg
                             for _lvl, msg in afc.logger.lines), afc.logger.lines)
 
+    def lose_reader_from(self, conn, mm):
+        """Every StartSend write is lost once the scan feed's counter reaches
+        `mm`, so the reader is given up for lost a few attempts later."""
+        conn.drop_reply = lambda n, method, reg: (method == 'mfrc522_reg_write'
+                                                  and reg == mod.BitFramingReg
+                                                  and bool(conn.feeds)
+                                                  and conn.counter(0) >= mm)
+
+    def test_a_reader_lost_past_one_revolution_still_calls_the_lane_bare(self):
+        """2026-12-22 17:56: the reader was lost 698mm into a 700mm scan, the
+        scan raised, and the tagless spool kept the firmware's stale record.
+        The spool had turned past the reader by then, so that is a sweep."""
+        m, unit, afc, conn, chips = self.bare(bowden=600.0, stage_scan_dist=0.0)
+        self.lose_reader_from(conn, 640.0)
+        ctx = self.insert(m, afc, unit)
+        lane = afc.lanes['lane1']
+        for field, value in BARE_LANE.items():
+            self.assertEqual(getattr(lane, field), value, field)
+        # Braked where the reader went, mid-feed, and credited by the counter
+        self.assertGreaterEqual(ctx['fed'], mod.SPOOL_REVOLUTION_MM)
+        self.assertLess(ctx['fed'], conn.feeds[0][1])
+        self.assertTrue(any(lvl == 'debug' and 'counts as a full sweep' in msg
+                            for lvl, msg in afc.logger.lines), afc.logger.lines)
+        self.assertTrue(any(lvl == 'info' and 'no tag answered' in msg
+                            for lvl, msg in afc.logger.lines), afc.logger.lines)
+        self.assertEqual([msg for lvl, msg in afc.logger.lines
+                          if lvl in ('warning', 'error')], [], afc.logger.lines)
+
+    def test_a_reader_lost_before_one_revolution_clears_nothing(self):
+        m, unit, afc, conn, chips = self.bare()
+        self.lose_reader_from(conn, 200.0)
+        ctx = self.insert(m, afc, unit)
+        self.assertStale(afc.lanes['lane1'])
+        self.assertLess(ctx['fed'], mod.SPOOL_REVOLUTION_MM)
+        self.assertTrue(ctx['done'])
+        self.assertTrue(any(lvl == 'warning' and 'stopped answering' in msg
+                            and 'keeps its filament data' in msg
+                            for lvl, msg in afc.logger.lines), afc.logger.lines)
+        self.assertEqual([msg for lvl, msg in afc.logger.lines if lvl == 'error'], [])
+
+    def test_a_reader_lost_past_a_revolution_on_a_silent_counter_clears_nothing(self):
+        """The credit is biased high for the head switch; a bare verdict needs
+        the opposite bias. With no counter reading at the moment the reader was
+        lost, nothing says how far the spool turned under a polling reader."""
+        m, unit, afc, conn, chips = self.bare(bowden=600.0, stage_scan_dist=0.0)
+        self.lose_reader_from(conn, 640.0)
+        real = m._feed_length
+        m._feed_length = lambda unit, slot: (None if conn.counter(0) >= 640.0
+                                             else real(unit, slot))
+        ctx = self.insert(m, afc, unit)
+        self.assertStale(afc.lanes['lane1'])
+        self.assertTrue(ctx['done'])
+        self.assertTrue(any(lvl == 'warning' and 'could not confirm' in msg
+                            for lvl, msg in afc.logger.lines), afc.logger.lines)
+
+    def test_a_reader_lost_early_on_a_stale_counter_clears_nothing(self):
+        """The counter holds the previous move's distance until this move
+        overwrites it. A reading over what the commanded speed could have fed
+        in the time is that, not a sweep."""
+        m, unit, afc, conn, chips = self.bare()
+        self.lose_reader_from(conn, 100.0)
+        real = m._feed_length
+        m._feed_length = lambda unit, slot: (650.0 if conn.counter(0) >= 100.0
+                                             else real(unit, slot))
+        self.insert(m, afc, unit)
+        self.assertStale(afc.lanes['lane1'])
+        self.assertTrue(any(lvl == 'warning' and 'could not confirm' in msg
+                            for lvl, msg in afc.logger.lines), afc.logger.lines)
+
+    def test_a_reader_lost_past_a_revolution_counts_the_counter_before_the_brake(self):
+        """A stop the unit refuses lets the feed run out, so the reading after
+        the brake is the whole scan. The sweep is what the reader polled
+        across, so it is read before the brake: here the reader went ~200mm
+        after 640mm, which is a sweep either way, and the credit is still the
+        whole scan for the head switch."""
+        m, unit, afc, conn, chips = self.bare(bowden=600.0, stage_scan_dist=0.0)
+        self.lose_reader_from(conn, 640.0)
+        conn.stop_rejections = 99
+        ctx = self.insert(m, afc, unit)
+        self.assertEqual(ctx['fed'], conn.feeds[0][1])
+        line = next(msg for lvl, msg in afc.logger.lines if 'stopped answering' in msg)
+        polled = float(re.search(r'answering (\d+)mm', line).group(1))
+        self.assertGreaterEqual(polled, 640.0)
+        self.assertLess(polled, conn.feeds[0][1])
+        self.assertEqual(afc.lanes['lane1'].color, BARE_LANE['color'])
+
     def test_a_scan_that_never_ran_clears_nothing(self):
         m, unit, afc, conn, chips = self.bare()
         m._busy.add((unit.name, 0))
@@ -2649,7 +2762,7 @@ class ConsoleNoiseTests(unittest.TestCase):
         return build(spools={NTAG: 7, CLASSIC: 9}, stage=True, pending=(8.0, tag), **kw)
 
     def test_a_scan_that_raises_puts_one_line_on_the_console_not_a_traceback(self):
-        """The printer, 2026-12-22 09:36: the reader exhausted its five register
+        """The printer, 2026-12-22 09:36: the reader exhausted its register
         timeout recoveries, the exception reached `_handle_stage_probe`, and
         **34 lines of Python traceback** went to the operator's screen. The
         console gets the cause in one line; the stack goes to debug, which
@@ -2659,12 +2772,14 @@ class ConsoleNoiseTests(unittest.TestCase):
         m._stage_scan = lambda *a, **kw: (_ for _ in ()).throw(
             mod.ACETimeoutError("ACE2 command 'mfrc522_reg_write' timed out after 0.8s"))
         self.probe(m, afc, unit)
-        errors = self.at(afc, 'error')
-        self.assertEqual(len(errors), 1, afc.logger.lines)
-        self.assertEqual(errors[0].count('\n'), 0, errors[0])
-        self.assertIn('letting AFC finish the insert', errors[0])
-        self.assertIn('timed out after 0.8s', errors[0])     # the cause, not just "failed"
-        self.assertNotIn('Traceback', errors[0])
+        # A warning, not an error: the insert carries on and nothing is damaged
+        self.assertEqual(self.at(afc, 'error'), [], afc.logger.lines)
+        warnings = self.at(afc, 'warning')
+        self.assertEqual(len(warnings), 1, afc.logger.lines)
+        self.assertEqual(warnings[0].count('\n'), 0, warnings[0])
+        self.assertIn('letting AFC finish the insert', warnings[0])
+        self.assertIn('timed out after 0.8s', warnings[0])     # the cause, not just "failed"
+        self.assertNotIn('Traceback', warnings[0])
         # ...and the stack is still recorded, just not on the console
         self.assertTrue(any('Traceback' in msg for msg in self.at(afc, 'debug')),
                         afc.logger.lines)
