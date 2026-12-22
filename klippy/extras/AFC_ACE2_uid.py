@@ -749,11 +749,10 @@ class AFC_ACE2_uid:
         # `initial + dist_hub + afc_bowden_length - load_approach_length`, which
         # is a property of the *bowden*, not of the spool. Scanning the whole of
         # it turns a long bowden into four or five pointless revolutions at
-        # `stage_speed` - a 2m bowden gives 2340mm, 94 seconds - and every extra
-        # second is another second in which AFC can re-enter the staging it is
-        # still waiting on. Past this the scan stops and hands the rest back,
-        # which AFC then feeds at `feed_speed`, exactly as it does after a tag
-        # brakes the scan early. 0 disables the cap.
+        # `stage_speed` - a 2m bowden gives 2340mm, 94 seconds. Past this the
+        # scan stops and hands the rest back, which AFC then feeds at
+        # `feed_speed`, exactly as it does after a tag brakes the scan early.
+        # 0 disables the cap.
         # Set it under SPOOL_REVOLUTION_MM and reads still happen, but no no-tag
         # verdict can clear a lane any more; the scan says so each time.
         self.stage_scan_dist = config.getfloat("stage_scan_dist", 700.0, minval=0.0)
@@ -785,10 +784,6 @@ class AFC_ACE2_uid:
         self._reg_ok: Dict[str, Any] = {}
         self._unsupported: Dict[str, Any] = {}
         self._busy: Set[Tuple[str, int]] = set()
-        # (unit name, slot) -> mm of staging feed a scan running on that slot
-        # owns right now. A second staging hook for the same lane is credited
-        # out of this, so AFC stages nothing on top of a feed already in flight.
-        self._scan_feed: Dict[Tuple[str, int], float] = {}
         self._collided = False
         self._last: Dict[str, Dict[str, Any]] = {}
         # Instrumentation: read_uid calls and seconds spent in the poll loop
@@ -1413,10 +1408,9 @@ class AFC_ACE2_uid:
         ~60 mm under Cart's defaults, so do not copy it.
 
         This is AFC's distance, not the scan's: it is how much filament is going
-        in either way, and so how much a second staging hook is credited out of.
-        How far the *scan* feeds is `stage_scan_dist`, which is about the spool,
-        not the bowden; `_stage_scan` takes the smaller of the two and leaves the
-        remainder to AFC at `feed_speed`.
+        in either way. How far the *scan* feeds is `stage_scan_dist`, which is
+        about the spool, not the bowden; `_stage_scan` takes the smaller of the
+        two and leaves the remainder to AFC at `feed_speed`.
 
         :return float: the whole staging distance, 0.0 when it cannot be derived
         """
@@ -1910,30 +1904,16 @@ class AFC_ACE2_uid:
         nothing downstream stops.
         """
         # First, before `_stat_reset`: this runs inline from the hook, but every
-        # `reactor.pause` in the poll and the brake yields, so a second staging
-        # hook can land mid-scan (an eject followed by AFC's own `_sync_slot_states`
-        # re-stage does it). A scan that is turned away here must
-        # leave the running scan's instrumentation alone; resetting first made it
-        # report `0 read attempts in 0.00s` on a read that had already succeeded.
+        # `reactor.pause` in the poll and the brake yields, so the staging hook
+        # of the other lane on this reader (slots 0 and 1 share one MFRC522) can
+        # land mid-scan. A scan that is turned away here must leave the running
+        # scan's instrumentation alone; resetting first made it report
+        # `0 read attempts in 0.00s` on a read that had already succeeded.
+        # Nothing of the turned-away lane has been fed, so nothing is credited.
+        # The same lane does not reach here twice: AFC_ACE claims a lane for the
+        # length of its staging and refuses a second one before this hook.
         reader_key = (unit.name, slot >> 1)
         if reader_key in self._busy:
-            # Same slot: AFC has started a second staging of this lane while the
-            # first one's scan still owns the feed (`loaded_to_hub` is not set
-            # until `_stage_to_toolhead` returns, so a staging that takes the
-            # length of a scan is re-entered). Crediting nothing here is what
-            # rammed the toolhead on 2026-12-22: AFC staged the whole
-            # `initial + fast` a second time, at feed_speed, on top of the
-            # budget already going in. The running scan and its own AFC flow
-            # deliver exactly one budget between them - braked early or fed in
-            # full - so this staging owes nothing and is credited out.
-            running = self._scan_feed.get((unit.name, slot))
-            if running is not None:
-                ctx["fed"] = running
-                ctx["done"] = True
-                self._log("warning", f"{lane.name}: staged again while its own scan still has "
-                          f"{running:.0f}mm of feed in flight; crediting that in full so nothing "
-                          "is fed on top of it. No tag is read for this second staging")
-                return
             self._log("info", f"{lane.name}: tag not read during staging, the reader is busy "
                       "with another read")
             return
@@ -1952,8 +1932,7 @@ class AFC_ACE2_uid:
         # be trusted for the remainder to be fed.
         # Sanity-checked *before* the cap, not after: capping a corrupted
         # 100000mm budget to a tidy 700mm would hide the fault behind a move
-        # that looks perfectly reasonable, and the number is also what a second
-        # staging hook gets credited out of. Nothing is fed on a budget like
+        # that looks perfectly reasonable. Nothing is fed on a budget like
         # that. The bound is BUDGET_MAX_MM rather than the per-move MOVE_MAX_MM
         # because a budget is an accounting figure, not a move: a real 2m bowden
         # stages 2340mm, which is past MOVE_MAX_MM and perfectly legitimate.
@@ -1981,10 +1960,6 @@ class AFC_ACE2_uid:
         swept = False
         before: Optional[float] = None
         self._busy.add(reader_key)
-        # Published before the feed is commanded, not after: the second staging
-        # hook can land while this scan is still in its parked poll, and it has
-        # to be credited then too - AFC would otherwise stage the lot.
-        self._scan_feed[(unit.name, slot)] = budget
         self._collided = False
         try:
             with self._suppress_assist(unit, slot), self._reader(unit, slot) as (_link, mfrc):
@@ -2121,14 +2096,13 @@ class AFC_ACE2_uid:
                     ctx["fed"] = fed
                     ctx["done"] = True
             finally:
-                # Given up last, and whatever happened above. The closing brake
-                # waits on the slot, so it yields to the reactor, and a staging
-                # hook landing in one of those yields has to still find the
-                # reader claimed and this feed on the books - handing it a free
-                # reader is handing it a second budget to feed on top of a slot
-                # that is still moving.
+                # Given up last, and whatever happened above: the scan owns the
+                # reader until it is done. The closing brake waits on the slot,
+                # so it yields to the reactor, and the other lane's staging hook
+                # landing in that yield has to still find the reader claimed -
+                # let in, its scan resets `_collided` and the counters before
+                # the verdict below reads them.
                 self._busy.discard(reader_key)
-                self._scan_feed.pop((unit.name, slot), None)
         if uid is None:
             # Whether the lane may be cleared turns on **how far we fed**, not
             # on which other tag answered. `swept` is set only by the path that

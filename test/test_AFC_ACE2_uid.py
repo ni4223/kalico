@@ -1087,8 +1087,7 @@ STAGING_MM = 750.0
 #: bowden's length, so the scan stops there and the last 50mm is AFC's to stage
 #: at `feed_speed`. Every assertion that says SCAN_MM is about the scan's own
 #: move; the ones that say STAGING_MM are about the distance AFC was going to
-#: feed either way, which is what centring borrows from and what a second
-#: staging hook is credited out of.
+#: feed either way, which is what centring borrows from.
 SCAN_MM = 700.0
 
 
@@ -1129,8 +1128,7 @@ class StageReadTests(unittest.TestCase):
         """A read needs the spool to turn once (314-628mm, finding 12); the
         staging distance is a property of the bowden. Tying the scan to the
         staging distance is what made a 2m bowden mean 2340mm at 25mm/s - 94
-        seconds of slow feed, four or five revolutions, and 94 seconds in which
-        AFC can re-enter the staging it is still waiting on."""
+        seconds of slow feed, four or five revolutions."""
         for bowden, budget in ((410., 750.), (2000., 2340.)):
             with self.subTest(bowden=bowden):
                 m, unit, afc, conn, chips = build(stage=True, bowden=bowden)
@@ -2219,7 +2217,12 @@ class ReentrantStagingTests(unittest.TestCase):
     `_stage_scan` runs inline from the hook, but every `reactor.pause` in the
     poll and the brake yields to Klipper's reactor, so a second
     `afc_ace:stage_probe_begin` can land mid-scan. It happened on the printer:
-    an eject followed by AFC's own `_sync_slot_states` re-stage (PLAN §19.9)."""
+    an eject followed by AFC's own `_sync_slot_states` re-stage (PLAN §19.9).
+
+    AFC_ACE now claims a lane for the length of its staging, so on a printer
+    the second hook is the *other* lane on the shared reader. The tests that
+    re-enter with the same lane reach the same reader-keyed guard, and get the
+    same answer: no read, nothing credited, nothing fed."""
 
     def reenter_during_brake(self, m, afc, unit, lane='lane1', again=None):
         """Fire the staging hook again from inside the running scan's brake.
@@ -2241,32 +2244,12 @@ class ReentrantStagingTests(unittest.TestCase):
         m._handle_stage_probe(afc.lanes[lane], ctx)
         return ctx, fired, second
 
-    def test_the_second_staging_of_the_same_lane_is_credited_the_whole_distance(self):
-        """The 2026-12-22 08:55 crash. AFC gates `_stage_to_toolhead` on
-        `lane.loaded_to_hub`, which it sets only once staging *returns*, so a
-        staging that takes as long as a scan gets re-entered - the printer did
-        it 36 seconds into an 855mm no-tag scan. The second hook was credited
-        0mm, so AFC staged the whole 855mm again at feed_speed on top of a feed
-        still in flight: ~1710mm went in, nothing watches the head switch during
-        a staging move, and the strand hit the toolhead.
-
-        The scan already in flight and the AFC flow it belongs to deliver
-        exactly one staging distance between them, braked early or fed in full,
-        so the second staging owes nothing and is credited out in full."""
-        m, unit, afc, conn, chips = build(spools={NTAG: 7}, stage=True,
-                                          pending=(8.0, Tag(NTAG)))
-        _ctx, _fired, second = self.reenter_during_brake(m, afc, unit)
-        self.assertEqual(second['fed'], STAGING_MM)
-        self.assertTrue(second['done'])
-        self.assertTrue(any(lvl == 'warning' and 'feed in flight' in msg
-                            for lvl, msg in afc.logger.lines), afc.logger.lines)
-
-    def test_a_hook_landing_in_the_closing_brake_is_still_turned_away(self):
-        """The lock and the credit are given up *after* the feed is closed off,
-        not before. The scan that broke mid-feed brakes from its `finally`, and
-        that brake waits on the slot - so it yields, and a hook landing in the
-        yield would otherwise find a free reader and command a second budget
-        into a slot that is still moving."""
+    def test_a_sibling_hook_landing_in_the_closing_brake_is_still_turned_away(self):
+        """The reader is given up *after* the feed is closed off, not before.
+        The scan that broke mid-feed brakes from its `finally`, and that brake
+        waits on the slot - so it yields, and lane2's hook landing in the yield
+        would otherwise find a free reader and start a scan of its own, which
+        resets `_collided` and the counters before lane1's verdict reads them."""
         m, unit, afc, conn, chips = build(spools={NTAG: 7}, stage=True,
                                           pending=(8.0, Tag(NTAG)))
         original = m._poll_for_uid
@@ -2278,11 +2261,14 @@ class ReentrantStagingTests(unittest.TestCase):
                 raise IOError('reader fell off the bus')
             return original(*a, **kw)
         m._poll_for_uid = once
-        _ctx, _fired, second = self.reenter_during_brake(m, afc, unit)
+        _ctx, _fired, second = self.reenter_during_brake(m, afc, unit, again='lane2')
         # The scan died with the feed running, so the brake it hit was the one
-        # in `finally` - and the hook that landed in it was still credited
-        self.assertEqual(second['fed'], STAGING_MM)
-        self.assertTrue(second['done'])
+        # in `finally` - and the hook that landed in it still found the reader
+        # claimed
+        self.assertTrue(any('the reader is busy with another read' in msg
+                            for _lvl, msg in afc.logger.lines), afc.logger.lines)
+        self.assertEqual(second['fed'], 0.0)
+        self.assertFalse(second['done'])
         self.assertEqual(len(conn.feeds), 1, conn.feeds)
 
     def test_the_sibling_lane_on_the_shared_reader_is_told_the_reader_is_busy(self):
@@ -2294,6 +2280,15 @@ class ReentrantStagingTests(unittest.TestCase):
         _ctx, _fired, second = self.reenter_during_brake(m, afc, unit, again='lane2')
         self.assertEqual(second['fed'], 0.0)
         self.assertFalse(second['done'])
+        self.assertTrue(any('the reader is busy with another read' in msg
+                            for _lvl, msg in afc.logger.lines), afc.logger.lines)
+
+    def test_the_second_scan_is_turned_away_by_the_busy_guard(self):
+        m, unit, afc, conn, chips = build(spools={NTAG: 7}, stage=True,
+                                          pending=(8.0, Tag(NTAG)))
+        self.reenter_during_brake(m, afc, unit)
+        # Proves the re-entry really landed; without this the test below could
+        # pass without ever exercising the overlap
         self.assertTrue(any('the reader is busy with another read' in msg
                             for _lvl, msg in afc.logger.lines), afc.logger.lines)
 
