@@ -498,6 +498,8 @@ class afcACE(afcUnit):
         # out), and lanes already sent to stage a spool left half-loaded
         self._seen_empty_idle: set[str] = set()
         self._stage_attempted: set[str] = set()
+        # Lanes with a staging feed in progress (_claim_staging)
+        self._staging: set[str] = set()
         # Lanes whose insert was dispatched but whose slot has not yet read 'ready'
         # on a settled poll. Staging after an insert re-baselines the next poll, so
         # a spool pulled out during it never shows a ready -> empty edge; for these
@@ -2370,6 +2372,28 @@ class afcACE(afcUnit):
                         f"past the head switch (about {wound:.0f}mm to clear it)")
         return True
 
+    def _claim_staging(self, lane: AFCLane) -> bool:
+        """
+        Claim the lane for one staging feed, so a second staging of the same
+        lane cannot feed it again on top of the first. A staging waits for
+        the unit and then feeds for up to minutes, and another one dispatched
+        for the lane in that time would otherwise wait its turn and then feed
+        the whole distance a second time, past the head switch. The reactor
+        runs one greenlet at a time and nothing here yields, so the check and
+        the claim cannot be split. The caller releases it in a `finally`.
+
+        :param lane: Lane about to be staged.
+        :return bool: True if the lane is now claimed, False if it is already
+                      staging and the caller must return without feeding.
+        """
+        if lane.name in self._staging:
+            self.logger.warning(f"ACE: {lane.name} is already staging, not staging it again")
+            self.logger.debug(f"ACE: second staging of {lane.name} was called from:",
+                              only_debug=True, traceback="".join(traceback.format_stack()))
+            return False
+        self._staging.add(lane.name)
+        return True
+
     def _stage_to_toolhead(self, lane: AFCLane) -> None:
         """
         Feed a freshly inserted spool to its head's filament switch and stop.
@@ -2398,40 +2422,46 @@ class afcACE(afcUnit):
         hub = lane.hub_obj
         bowden = getattr(hub, 'afc_bowden_length', 0) if hub else 0
         approach = min(max(self.load_approach_length, 0.0), bowden)
-        with self._operation():
-            try:
-                # Wait out the unit's own insert cycle, or it rejects the feed
-                self._wait_for_ace_ready(timeout=self.prep_ready_timeout)
-                fast = lane.dist_hub + bowden - approach
-                if self._feed_to_hub_probing(lane, slot, fast) is False:
-                    lane.loaded_to_hub = False
-                    self._set_hub_state(lane, False)
-                    lane.prep_state = False
-                    self.afc.save_vars()
+        if not self._claim_staging(lane):
+            return
+        try:
+            with self._operation():
+                try:
+                    # Wait out the unit's own insert cycle, or it rejects the feed
+                    self._wait_for_ace_ready(timeout=self.prep_ready_timeout)
+                    fast = lane.dist_hub + bowden - approach
+                    if self._feed_to_hub_probing(lane, slot, fast) is False:
+                        lane.loaded_to_hub = False
+                        self._set_hub_state(lane, False)
+                        lane.prep_state = False
+                        self.afc.save_vars()
+                        return
+                    fed, reached = 0.0, lane.get_toolhead_pre_sensor_state()
+                    if not reached:
+                        fed, reached = self._feed_until_sensor(
+                            slot, lane, approach + self.insert_feed_extra,
+                            step_size=self.insert_feed_step)
+                    if not reached:
+                        back = bowden - approach + fed
+                        self.logger.warning(
+                            f"ACE: {lane.name} did not reach its head switch "
+                            f"({fast + fed:.0f}mm fed); winding it back {back:.0f}mm to the "
+                            "park point")
+                        self._wait_for_ace_ready()
+                        self._ace.unwind_filament(slot, back, self.retract_speed)
+                        self._wait_for_feed_complete(slot, back, self.retract_speed)
+                except Exception as e:
+                    self.logger.error(f"ACE: feeding {lane.name} to its head switch failed: {e}")
                     return
-                fed, reached = 0.0, lane.get_toolhead_pre_sensor_state()
-                if not reached:
-                    fed, reached = self._feed_until_sensor(
-                        slot, lane, approach + self.insert_feed_extra,
-                        step_size=self.insert_feed_step)
-                if not reached:
-                    back = bowden - approach + fed
-                    self.logger.warning(
-                        f"ACE: {lane.name} did not reach its head switch "
-                        f"({fast + fed:.0f}mm fed); winding it back {back:.0f}mm to the park point")
-                    self._wait_for_ace_ready()
-                    self._ace.unwind_filament(slot, back, self.retract_speed)
-                    self._wait_for_feed_complete(slot, back, self.retract_speed)
-            except Exception as e:
-                self.logger.error(f"ACE: feeding {lane.name} to its head switch failed: {e}")
-                return
-            lane.loaded_to_hub = True
-            self._set_hub_state(lane, True)
-            self._set_toolhead_staged(lane.name, reached)
-            self.afc.save_vars()
-            if reached:
-                self.logger.info(f"ACE: {lane.name} fed to its head switch "
-                                 f"({fast + fed:.0f}mm), ready to load")
+                lane.loaded_to_hub = True
+                self._set_hub_state(lane, True)
+                self._set_toolhead_staged(lane.name, reached)
+                self.afc.save_vars()
+                if reached:
+                    self.logger.info(f"ACE: {lane.name} fed to its head switch "
+                                     f"({fast + fed:.0f}mm), ready to load")
+        finally:
+            self._staging.discard(lane.name)
 
     def prep_post_load(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
@@ -2469,42 +2499,47 @@ class afcACE(afcUnit):
             or not self._ace.connected):
             return
 
-        with self._operation():
-            max_attempts = 3
-            for attempt in range(max_attempts):
-                try:
-                    # Wait out the unit's own insert cycle, or it rejects the
-                    # staging feed with error_2.
-                    self._wait_for_ace_ready(timeout=self.prep_ready_timeout)
-                    if self._feed_to_hub_probing(lane, slot, lane.dist_hub) is False:
-                        # Spool pulled back out mid-stage, don't mark it staged
-                        # and don't retry; reset prep so a fresh insert stages clean.
-                        lane.loaded_to_hub = False
-                        self._set_hub_state(lane, False)
-                        lane.prep_state = False
+        if not self._claim_staging(lane):
+            return
+        try:
+            with self._operation():
+                max_attempts = 3
+                for attempt in range(max_attempts):
+                    try:
+                        # Wait out the unit's own insert cycle, or it rejects the
+                        # staging feed with error_2.
+                        self._wait_for_ace_ready(timeout=self.prep_ready_timeout)
+                        if self._feed_to_hub_probing(lane, slot, lane.dist_hub) is False:
+                            # Spool pulled back out mid-stage, don't mark it staged
+                            # and don't retry; reset prep so a fresh insert stages clean.
+                            lane.loaded_to_hub = False
+                            self._set_hub_state(lane, False)
+                            lane.prep_state = False
+                            self.afc.save_vars()
+                            return
+                        lane.loaded_to_hub = True
+                        self._set_hub_state(lane, True)
                         self.afc.save_vars()
+                        self.logger.info(f"ACE prep_post_load: {lane.name} staged at hub "
+                                         f"(dist_hub={lane.dist_hub:.0f}mm)")
+                        if (lane.td1_when_loaded
+                            and lane.td1_device_id
+                            and self.afc.td1_present):
+                            self.logger.info(f"ACE prep_post_load: capturing TD-1 data for {lane.name}")
+                            self.capture_td1_data(lane, gcmd=gcmd)
                         return
-                    lane.loaded_to_hub = True
-                    self._set_hub_state(lane, True)
-                    self.afc.save_vars()
-                    self.logger.info(f"ACE prep_post_load: {lane.name} staged at hub "
-                                     f"(dist_hub={lane.dist_hub:.0f}mm)")
-                    if (lane.td1_when_loaded
-                        and lane.td1_device_id
-                        and self.afc.td1_present):
-                        self.logger.info(f"ACE prep_post_load: capturing TD-1 data for {lane.name}")
-                        self.capture_td1_data(lane, gcmd=gcmd)
-                    return
-                except Exception as e:
-                    if attempt < max_attempts - 1:
-                        wait = 5.0 * (attempt + 1)
-                        self.logger.warning(
-                            f"ACE prep_post_load: attempt {attempt + 1}/{max_attempts} "
-                            f"failed, retrying in {wait:.0f}s: {e}")
-                        self.afc.reactor.pause(self.afc.reactor.monotonic() + wait)
-                        continue
-                    self.logger.error(f"ACE prep_post_load failed for {lane.name} after "
-                                      f"{max_attempts} attempts: {e}")
+                    except Exception as e:
+                        if attempt < max_attempts - 1:
+                            wait = 5.0 * (attempt + 1)
+                            self.logger.warning(
+                                f"ACE prep_post_load: attempt {attempt + 1}/{max_attempts} "
+                                f"failed, retrying in {wait:.0f}s: {e}")
+                            self.afc.reactor.pause(self.afc.reactor.monotonic() + wait)
+                            continue
+                        self.logger.error(f"ACE prep_post_load failed for {lane.name} after "
+                                          f"{max_attempts} attempts: {e}")
+        finally:
+            self._staging.discard(lane.name)
 
     def eject_lane(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
