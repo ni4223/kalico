@@ -176,6 +176,17 @@ SENSOR_POLL_S = 0.02
 # The unit drops a stop sent within ~250 ms of the move it ends (its setup
 # delay), so a stop is confirmed against the status and resent.
 STOP_CONFIRM_TRIES = 3
+# Seconds between stops while the head switch keeps asking for one.
+SWITCH_STOP_REPEAT_S = 0.3
+# Seconds for a stopped feed to go idle: longer than the longest staging feed.
+STOP_IDLE_LIMIT_S = 15.0
+# A staging feed this many mm short is left to the slow approach (which can
+# cover far more); a counter this close to a feed's length may be that feed's.
+FEED_SHORT_MM = 50.0
+# Seconds a feed gets to start before an unchanged counter means it never ran.
+FEED_NO_START_S = 8.0
+# Seconds the head switch's readings are still logged for after a staging.
+SWITCH_LOG_TAIL_S = 15.0
 # Times a long load feed that ends in feed_error is resent for what it has left.
 LOAD_FEED_ERROR_RESENDS = 2
 # Seconds a Loaded lane's slot must read empty on every settled poll before the
@@ -500,6 +511,8 @@ class afcACE(afcUnit):
         self._stage_attempted: set[str] = set()
         # Lanes with a staging feed in progress (_claim_staging)
         self._staging: set[str] = set()
+        # Per lane, what ends the log of its head switch's readings
+        self._switch_logs: Dict[str, Callable[[], None]] = {}
         # Lanes whose insert was dispatched but whose slot has not yet read 'ready'
         # on a settled poll. Staging after an insert re-baselines the next poll, so
         # a spool pulled out during it never shows a ready -> empty edge; for these
@@ -2080,7 +2093,8 @@ class afcACE(afcUnit):
             self._operation_active = prev
             self._prev_states_stale = True
 
-    def _feed_to_hub_probing(self, lane: AFCLane, slot: int, dist_hub: float) -> bool:
+    def _feed_to_hub_probing(self, lane: AFCLane, slot: int, dist_hub: float,
+                             stop_at: Optional[AFCLane] = None) -> bool:
         """
         Feed the filament into the unit and on to the hub, giving an RFID
         integration a chance to read the tag *during* the load.
@@ -2094,6 +2108,8 @@ class afcACE(afcUnit):
         :param lane: lane being staged
         :param slot: 0-based ACE slot index for the lane
         :param dist_hub: lane-to-hub distance in mm
+        :param stop_at: lane whose head switch ends the feed, None for a feed
+            that ends short of it
         :return bool: False when the spool was removed mid-stage, else True
         """
         if self._ace is None:
@@ -2122,9 +2138,13 @@ class afcACE(afcUnit):
                 remaining = total - fed
                 if remaining > 0.5:
                     self._wait_for_ace_ready(timeout=self.prep_ready_timeout)
-                    self._ace.feed_filament(slot, remaining, self.feed_speed)
-                    self._wait_for_feed_complete(slot, remaining, self.feed_speed)
-                    fed += remaining
+                    if stop_at is not None:
+                        removed = not self._feed_to_switch(stop_at, slot, remaining)
+                    else:
+                        self._ace.feed_filament(slot, remaining, self.feed_speed)
+                        self._wait_for_feed_complete(slot, remaining, self.feed_speed)
+                    if not removed:
+                        fed += remaining
         finally:
             try:
                 self.printer.send_event("afc_ace:stage_probe_end", lane, ctx)
@@ -2137,6 +2157,213 @@ class afcACE(afcUnit):
                               f"aborting (fed {fed:.0f}/{total:.0f}mm)")
             return False
         return True
+
+    def _feed_to_switch(self, lane: AFCLane, slot: int, length: float) -> bool:
+        """
+        Feed towards the head's switch, and once more for what is missing when
+        the unit's counter shows the feed ran short or never ran.
+
+        :param lane: Lane whose head switch ends the feed.
+        :param slot: Its ACE slot.
+        :param length: Distance to feed in mm.
+        :return bool: False when the spool was removed, else True.
+        """
+        short = self._feed_until_switch(lane, slot, length)
+        if short > FEED_SHORT_MM:
+            self.logger.debug(f"ACE: {lane.name} was fed {short:.0f}mm less than the "
+                              f"{length:.0f}mm asked for, feeding that")
+            if self._slot_reports_empty(slot):
+                return False
+            self._wait_for_ace_ready(timeout=self.prep_ready_timeout)
+            short = self._feed_until_switch(lane, slot, short)
+            if short > FEED_SHORT_MM:
+                error_str = f"the ACE fed it {short:.0f}mm too little, twice"
+                raise RuntimeError(error_str)
+        return True
+
+    def _feed_until_switch(self, lane: AFCLane, slot: int, length: float) -> float:
+        """
+        One feed that ends at the head's switch or after `length`. A timer reads
+        the switch and stops the feed, since the reply to the feed command can
+        take longer to arrive, or to be given up on, than the filament takes.
+
+        :param lane: Lane whose head switch ends the feed.
+        :param slot: Its ACE slot.
+        :param length: Distance to feed in mm.
+        :return float: How many mm the feed fell short; 0 at the switch, or when
+            it ended normally and the unit can't say.
+        """
+        if self._head_switch_now(lane):
+            return 0.0
+        reactor = self.afc.reactor
+        before = self._feed_counters(slot)
+        at_switch = failed = False
+        next_stop = 0.0
+
+        def watch(eventtime: float) -> float:
+            # An exception out of a timer shuts Klipper down
+            nonlocal at_switch, failed, next_stop
+            try:
+                at_switch = at_switch or self._head_switch_now(lane)
+                if at_switch and eventtime >= next_stop:
+                    next_stop = eventtime + SWITCH_STOP_REPEAT_S
+                    self._ace.stop_feed_filament(slot)
+            except Exception as e:
+                if not failed:
+                    failed = True
+                    self.logger.debug(f"ACE: watching {lane.name}'s head switch: {e}")
+            return reactor.monotonic() + SENSOR_POLL_S
+
+        lost = None
+        ended = False
+        sent = reactor.monotonic()
+        timer = reactor.register_timer(watch, sent)
+        try:
+            try:
+                self._ace.feed_filament(slot, length, self.feed_speed)
+            except Exception as e:
+                if self._feed_not_sent(e):
+                    raise
+                lost = e                    # the unit may have it and be feeding
+                self.logger.debug(f"ACE: no answer to {lane.name}'s feed: {e}")
+            while not at_switch:
+                ended = self._wait_for_feed_complete(slot, length, self.feed_speed)
+                after = self._feed_counters(slot) if before else None
+                # The counter keeps the last move's value until the next one
+                # starts, so one that read about this long already says nothing
+                telling = (after is not None
+                           and (after != before or abs(before[0] - length) > FEED_SHORT_MM))
+                if ((telling and after != before) or (ended and not telling)
+                        or reactor.monotonic() - sent >= FEED_NO_START_S):
+                    break
+                # It may still start. The wait returns at once without a connection
+                reactor.pause(reactor.monotonic() + 0.2)
+            if ((at_switch or lost is not None or not ended)
+                    and not self._stop_until_idle(slot)):
+                error_str = "the ACE did not confirm that the feed stopped"
+                raise RuntimeError(error_str)
+            after = self._feed_counters(slot) if before and not at_switch else None
+            if at_switch:
+                return 0.0
+        finally:
+            reactor.unregister_timer(timer)
+        if after is not None:
+            if after == before and abs(before[0] - length) > FEED_SHORT_MM:
+                return length
+            if after != before and after[1] >= 0:
+                return max(length - after[0], 0.0)
+        if ended and lost is None:
+            return 0.0
+        error_str = f"the ACE can't say how far it fed ({lost or 'it never started'})"
+        raise RuntimeError(error_str)
+
+    def _stop_until_idle(self, slot: int) -> bool:
+        """
+        Stop the slot's feed until two status readings in a row show it idle.
+
+        :param slot: 0-based ACE slot index being fed.
+        :return bool: False when it was not confirmed idle in STOP_IDLE_LIMIT_S.
+        """
+        reactor = self.afc.reactor
+        deadline = reactor.monotonic() + STOP_IDLE_LIMIT_S
+        idle = 0
+        while reactor.monotonic() < deadline:
+            try:
+                if not idle:
+                    self._ace.stop_feed_filament(slot)
+                reactor.pause(reactor.monotonic() + SWITCH_STOP_REPEAT_S)
+                moving = self._slot_is_moving(self._ace.get_status(timeout=2.0), slot)
+            except Exception as e:
+                self.logger.debug(f"ACE: stopping the feed on slot {slot}: {e}")
+                moving = True
+            idle = 0 if moving else idle + 1
+            if idle >= 2:
+                return True
+        return False
+
+    def _feed_counters(self, slot: int) -> Optional[Tuple[float, int]]:
+        """
+        The slot's distance counters for its last move.
+
+        :param slot: 0-based ACE slot index.
+        :return Optional[Tuple[float, int]]: (length, encoder count, negative for
+            a rollback), or None when the unit can't say.
+        """
+        try:
+            info = self._ace.send_command("get_feed_info", timeout=2.0)["feed_info"][slot]
+            length, decoder = float(info["length"]), int(info.get("decoder") or 0)
+        except Exception:
+            return None
+        return length, decoder - (1 << 64) if decoder >= 1 << 63 else decoder
+
+    @staticmethod
+    def _feed_not_sent(error: Exception) -> bool:
+        """
+        Whether a failed feed command certainly moved nothing: the unit refused
+        it or there was no connection. A lost reply or a failed write says neither.
+        """
+        return re.match(r"ACE2? (command '\w+' failed: code=\d+|not connected$)",
+                        str(error)) is not None
+
+    def _log_switch_readings(self, lane: AFCLane) -> Callable[[], None]:
+        """
+        Log when each of the head switch's three readings first turns on during
+        a staging, to show how far they lag each other. Reads only: nothing may
+        depend on it.
+
+        :param lane: Lane being staged.
+        :return Callable: call when the staging ends; the log ends by itself.
+        """
+        reactor = self.afc.reactor
+        readings = {
+            "raw": lambda: self._head_switch_now(lane),
+            "AFC": lane.get_toolhead_pre_sensor_state,
+            "Fluidd": lambda: lane.extruder_obj.fila_tool_start.runout_helper.filament_present}
+        was_off: Set[str] = set()           # one still on from the last spool is not news
+        seen: Dict[str, float] = {}
+        until = reactor.NEVER
+
+        def finish() -> None:
+            if self._switch_logs.get(lane.name) is not finish:
+                return
+            del self._switch_logs[lane.name]
+            reactor.unregister_timer(timer)
+            if seen:
+                first = seen.get("raw", min(seen.values()))
+                self.logger.debug(f"{lane.name} head switch: " + ", ".join(
+                    f"{name} not seen" if name not in seen
+                    else f"{name} {seen[name] - first:{'' if name == 'raw' else '+'}.2f} s"
+                    for name in readings))
+
+        def tick(eventtime: float) -> float:
+            # An exception out of a timer shuts Klipper down
+            try:
+                for name, read in readings.items():
+                    try:
+                        on = bool(read())
+                    except Exception:
+                        continue
+                    if not on:
+                        was_off.add(name)
+                    elif name in was_off:
+                        seen.setdefault(name, eventtime)
+                if len(seen) == len(readings) or eventtime >= until:
+                    finish()
+                    return reactor.NEVER
+            except Exception:
+                return reactor.NEVER
+            return reactor.monotonic() + SENSOR_POLL_S
+
+        def staging_ended() -> None:
+            nonlocal until
+            until = reactor.monotonic() + SWITCH_LOG_TAIL_S
+
+        last = self._switch_logs.get(lane.name)
+        if last is not None:
+            last()
+        self._switch_logs[lane.name] = finish
+        timer = reactor.register_timer(tick, reactor.monotonic())
+        return staging_ended
 
     @staticmethod
     def _multiplex_tool_numbers(config: ConfigWrapper) -> Dict[Tuple[int, int], int]:
@@ -2424,19 +2651,20 @@ class afcACE(afcUnit):
         approach = min(max(self.load_approach_length, 0.0), bowden)
         if not self._claim_staging(lane):
             return
+        staging_ended = self._log_switch_readings(lane)
         try:
             with self._operation():
                 try:
                     # Wait out the unit's own insert cycle, or it rejects the feed
                     self._wait_for_ace_ready(timeout=self.prep_ready_timeout)
                     fast = lane.dist_hub + bowden - approach
-                    if self._feed_to_hub_probing(lane, slot, fast) is False:
+                    if self._feed_to_hub_probing(lane, slot, fast, stop_at=lane) is False:
                         lane.loaded_to_hub = False
                         self._set_hub_state(lane, False)
                         lane.prep_state = False
                         self.afc.save_vars()
                         return
-                    fed, reached = 0.0, lane.get_toolhead_pre_sensor_state()
+                    fed, reached = 0.0, self._head_switch_now(lane)
                     if not reached:
                         fed, reached = self._feed_until_sensor(
                             slot, lane, approach + self.insert_feed_extra,
@@ -2457,11 +2685,14 @@ class afcACE(afcUnit):
                 self._set_hub_state(lane, True)
                 self._set_toolhead_staged(lane.name, reached)
                 self.afc.save_vars()
-                if reached:
+                if reached and not fed:
+                    self.logger.info(f"ACE: {lane.name} is at its head switch, ready to load")
+                elif reached:
                     self.logger.info(f"ACE: {lane.name} fed to its head switch "
                                      f"({fast + fed:.0f}mm), ready to load")
         finally:
             self._staging.discard(lane.name)
+            staging_ended()
 
     def prep_post_load(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """

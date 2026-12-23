@@ -173,7 +173,7 @@ def make_unit(*lanes, insert_feed_to_toolhead=True):
         unit.calls.append(('ready_wait',))
         yield_at('ready_wait')
 
-    def feed_to_hub_probing(lane, slot, dist):
+    def feed_to_hub_probing(lane, slot, dist, stop_at=None):
         unit.calls.append(('feed', lane.name, dist))
         if unit.fast_raises is not None:
             raise unit.fast_raises
@@ -200,6 +200,8 @@ def make_unit(*lanes, insert_feed_to_toolhead=True):
     unit._wait_for_ace_ready = wait_for_ace_ready
     unit._feed_to_hub_probing = feed_to_hub_probing
     unit._feed_until_sensor = feed_until_sensor
+    unit._head_switch_now = lambda lane: lane.head_switch
+    unit._log_switch_readings = lambda lane: lambda: None
     unit._wait_for_feed_complete = wait_for_feed_complete
     unit._set_hub_state = lambda lane, state: None
     unit._set_toolhead_staged = set_toolhead_staged

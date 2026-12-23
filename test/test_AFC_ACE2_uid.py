@@ -3205,8 +3205,11 @@ def _load_staging_ace():
               '_stop_feed_at_sensor', 'on_filament_insert', '_watch_slot_tag',
               '_defer_factory_rfid', '_read_slot_tag', '_refresh_slot_inventory',
               '_store_slot_rfid', '_shared_rfid_ambiguous', '_sync_slot_loaded_state',
-              '_head_switch_now'}
+              '_head_switch_now', '_feed_to_switch', '_feed_until_switch', '_stop_until_idle',
+              '_feed_counters', '_feed_not_sent', '_log_switch_readings'}
     constants = {'FEED_SPEED_CEILING', 'SENSOR_POLL_S', 'STOP_CONFIRM_TRIES', 'MODE_DIRECT',
+                 'SWITCH_STOP_REPEAT_S', 'STOP_IDLE_LIMIT_S', 'FEED_SHORT_MM',
+                 'FEED_NO_START_S', 'SWITCH_LOG_TAIL_S',
                  'TAG_NOZZLE_RANGE', 'TAG_BED_RANGE', '_BRAND_SKUS'}
     functions = {'rgb_array_to_hex', 'tag_brand', '_tag_temp', 'apply_filament_defaults'}
     tree = ast.parse(_ACE_PATH.read_text(encoding='utf-8'))
@@ -3488,16 +3491,37 @@ class HeadLane(Lane):
         self.load_to_hub = True
         self.td1_when_loaded = False
         self.td1_device_id = None
+        #: Seconds each of the switch's three readings lags the switch. On the
+        #: printer Fluidd's is about 11 s late; the other two should be prompt.
+        self.raw_late = self.afc_late = self.fluidd_late = 0.
+        self._closed_at = 0.
         lane = self
 
         class Button:
             @property
             def physical_state(self):
-                return lane.get_toolhead_pre_sensor_state()
-        self.extruder_obj = types.SimpleNamespace(debounce_button_start=Button())
+                return lane._switch_reads(lane.raw_late)
+
+        class RunoutHelper:
+            @property
+            def filament_present(self):
+                return lane._switch_reads(lane.fluidd_late)
+        self.extruder_obj = types.SimpleNamespace(
+            debounce_button_start=Button(),
+            fila_tool_start=types.SimpleNamespace(runout_helper=RunoutHelper()))
 
     def get_toolhead_pre_sensor_state(self):
-        return not self.dead_switch and self.unit_obj._ace.position(self.slot) >= SWITCH_MM
+        return self._switch_reads(self.afc_late)
+
+    def _switch_reads(self, late):
+        conn = self.unit_obj._ace
+        if self.dead_switch or conn.position(self.slot) < SWITCH_MM:
+            return False
+        # When it closed, not when somebody first looked
+        start, move = conn.start[self.slot], conn.moves.get(self.slot)
+        if move is not None and start < SWITCH_MM:
+            self._closed_at = move.start + (SWITCH_MM - start) / move.speed
+        return conn.clock() >= self._closed_at + late
 
 
 class InsertSpool(Spool):
@@ -3546,7 +3570,7 @@ class Rig:
             retract_speed=100.0, feed_departure_timeout=3.0, calibration_step=10.0,
             _staging=set(), _empty_since={}, _prev_states_stale=False, _hw_status_time=None,
             _last_move_error=None, _hub_calibration_saved_lane_load_to_hub={},
-            _unit_load_to_hub=None, _hub_load_suppressed=set())
+            _unit_load_to_hub=None, _hub_load_suppressed=set(), _switch_logs={})
         afc.units = {'ACE_1': unit}
         self.printer_event = printer.send_event
         self.module = mod.AFC_ACE2_uid(Config(printer, **opts))
@@ -3969,6 +3993,416 @@ class TrueDistanceTests(unittest.TestCase):
                 self.assertEqual(len(rig.conn.unwinds), 1)
                 self.assertGreater(rig.conn.peak[0], SWITCH_MM)
                 self.assertLessEqual(rig.conn.peak[0], TRAVEL_CAP_MM + CREDIT_SLACK_MM)
+
+
+class RemainderTests(unittest.TestCase):
+    """The feed AFC adds after the scan. It ends at the head switch, whatever
+    the code that sent it is waiting for, and nothing is fed again or wound back
+    on a guess about how far it went."""
+    READ_MM = 200.0
+
+    def rig(self, start=0.0, fault=None, read=True, **opts):
+        """A lane whose tip starts `start` mm in. The tag is read 200mm further
+        on, so the remainder is feed 2, and `fault` is what happens to it."""
+        rig = Rig(spools={NTAG: 7}, **opts)
+        rig.conn.place(0, start)
+        if read:
+            rig.tag_at(start + self.READ_MM, Tag(NTAG))
+        rig.conn.feed_faults = {2: fault}
+        return rig
+
+    def blind(self, start=0.0, fault=None):
+        """No scan: AFC feeds the whole staging in one go, as feed 1."""
+        rig = self.rig(start, read=False, stage_read=False)
+        rig.conn.feed_faults = {1: fault}
+        return rig
+
+    def before_remainder(self, rig, fn):
+        """Run fn right before AFC gets the remainder ready."""
+        real = rig.unit._slot_reports_empty
+
+        def hook(*a, **kw):
+            if rig.conn.feeds:          # the module asks too, before its scan
+                rig.unit._slot_reports_empty = real
+                fn()
+            return real(*a, **kw)
+        rig.unit._slot_reports_empty = hook
+
+    def errors(self, rig):
+        return [msg for level, msg in rig.unit_log.lines if level == 'error']
+
+    def switch_lines(self, rig):
+        return [msg for level, msg in rig.unit_log.lines
+                if level == 'debug' and 'head switch: raw' in msg]
+
+    def assertAtSwitch(self, rig):
+        self.assertEqual(rig.conn.unwinds, [], 'the lane was wound back')
+        self.assertLessEqual(
+            rig.conn.peak[0], SWITCH_MM + SWITCH_COAST_MM,
+            f"the tip went {rig.conn.peak[0] - SWITCH_MM:.0f}mm past the head switch")
+        self.assertEqual(rig.unit.staged, {'lane1': True},
+                         f"not staged, the tip is at {rig.conn.position(0):.0f}mm")
+        self.assertGreaterEqual(rig.conn.position(0), SWITCH_MM)
+        self.assertTrue(rig.lane.loaded_to_hub)
+
+    def assertGaveUp(self, rig, feeds):
+        """An error, nothing recorded, and nothing moved after the last feed."""
+        self.assertEqual(len(rig.conn.feeds), feeds)
+        self.assertEqual(rig.conn.unwinds, [])
+        self.assertEqual(rig.unit.staged, {})
+        self.assertFalse(rig.lane.loaded_to_hub)
+        self.assertEqual(len(self.errors(rig)), 1)
+
+    def test_r1_a_remainder_started_deep_stops_at_the_switch(self):
+        for start in (300.0, 600.0):
+            with self.subTest(start=start):
+                rig = self.rig(start)
+                rig.stage()
+                self.assertAtSwitch(rig)
+
+    def test_r2_the_same_without_a_scan(self):
+        for start in (300.0, 600.0):
+            with self.subTest(start=start):
+                rig = self.blind(start)
+                rig.stage()
+                self.assertAtSwitch(rig)
+
+    def test_r3_a_remainder_that_runs_without_a_reply_is_finished(self):
+        for fault in ('lost_reply', 'write_failed'):
+            with self.subTest(fault=fault):
+                rig = self.rig(fault=fault)
+                rig.stage()
+                self.assertAtSwitch(rig)
+
+    def test_r4_the_switch_stops_it_while_the_reply_is_still_awaited(self):
+        for fault in ('lost_reply', 'write_failed'):
+            with self.subTest(fault=fault):
+                rig = self.rig(300.0, fault)
+                rig.stage()
+                self.assertAtSwitch(rig)
+                self.assertEqual(len(rig.conn.feeds), 2)
+
+    def test_r5_a_remainder_that_falls_short_is_made_up(self):
+        for fault in ('dead', ('late', 5.0), ('partial', 60.0)):
+            with self.subTest(fault=fault):
+                rig = self.rig(fault=fault)
+                rig.stage()
+                self.assertAtSwitch(rig)
+
+    def test_r5_a_late_start_is_waited_for_not_fed_twice(self):
+        rig = self.rig(fault=('late', 5.0))
+        rig.stage()
+        self.assertEqual([f for f in rig.conn.feeds if f[1] > 10.0][2:], [])
+
+    def test_r5_a_few_mm_short_is_left_to_the_creep(self):
+        rig = self.rig()
+        self.before_remainder(rig, lambda: rig.conn.feed_faults.update(
+            {2: ('partial', LANE1_STAGING - rig.conn.position(0) - 40.0)}))
+        rig.stage()
+        self.assertAtSwitch(rig)
+        self.assertEqual([f for f in rig.conn.feeds if f[1] > 10.0][2:], [])
+
+    def test_r5_a_remainder_dead_twice_is_not_crept_or_wound_back(self):
+        """With the tip 650mm short the creep cannot reach the switch, and the
+        wind-back after it would pull the filament out of the gears."""
+        rig = self.rig()
+        rig.conn.feed_faults = {2: 'dead', 3: 'dead'}
+        rig.stage()
+        self.assertGaveUp(rig, feeds=3)
+        self.assertGreater(rig.conn.position(0), 199.0)
+
+    def test_r5_a_spool_pulled_out_meanwhile_is_not_fed_again(self):
+        rig = self.rig(fault=('partial', 60.0))
+        real = rig.conn.get_status
+
+        def status(timeout=3.0):
+            st = real(timeout)
+            if len(rig.conn.feeds) > 1 and st['status'] == 'ready':
+                st['slots'][0]['status'] = 'empty'
+            return st
+        rig.conn.get_status = status
+        rig.stage()
+        self.assertEqual(len(rig.conn.feeds), 2)
+        self.assertFalse(rig.lane.prep_state)
+        self.assertEqual(self.errors(rig), [])
+
+    def test_r6_a_remainder_that_never_arrives_is_sent_again(self):
+        rig = self.rig(fault='lost_command')
+        rig.stage()
+        self.assertAtSwitch(rig)
+
+    def test_r7_a_lost_remainder_nobody_can_measure_moves_nothing_more(self):
+        with self.subTest('no counter'):
+            rig = self.rig(fault='lost_command')
+            rig.conn.no_counter = True
+            rig.stage()
+            self.assertGaveUp(rig, feeds=2)
+        with self.subTest('the counter already read about this long'):
+            rig = self.rig(fault='lost_command')
+
+            def same_as_last():
+                conn = rig.conn
+                conn.start[0] = conn.position(0)
+                conn.moves.pop(0)
+                conn._last_move[0] = LANE1_STAGING - conn.start[0]
+            self.before_remainder(rig, same_as_last)
+            rig.stage()
+            self.assertGaveUp(rig, feeds=2)
+
+    def test_r7_a_healthy_remainder_without_a_counter_counts_as_fed(self):
+        rig = self.rig()
+        rig.conn.no_counter = True
+        rig.stage()
+        self.assertAtSwitch(rig)
+
+    def test_r8_a_refused_remainder_is_not_sent_again(self):
+        rig = self.rig(fault='refused')
+        rig.stage()
+        self.assertGaveUp(rig, feeds=2)
+
+    def test_r9_a_switch_that_closed_before_the_remainder_gets_no_feed(self):
+        rig = self.rig()
+
+        def at_switch():
+            rig.conn.position(0)
+            rig.conn.moves.pop(0)
+            rig.conn.place(0, SWITCH_MM + 1.0)
+        self.before_remainder(rig, at_switch)
+        rig.stage()
+        self.assertEqual(len(rig.conn.feeds), 1, 'a remainder was sent')
+        self.assertAtSwitch(rig)
+
+    def test_r10_a_dead_switch_never_takes_the_travel_past_the_cap(self):
+        for fault in (None, 'lost_reply', 'write_failed', 'dead', ('late', 5.0),
+                      ('partial', 60.0), 'lost_command'):
+            with self.subTest(fault=fault):
+                rig = self.rig(fault=fault)
+                rig.lane.dead_switch = True
+                rig.stage()
+                self.assertLessEqual(rig.conn.peak[0], TRAVEL_CAP_MM + CREDIT_SLACK_MM)
+                self.assertGreater(rig.conn.position(0), 0.0, 'out of the gears')
+
+    def test_r11_no_timer_outlives_the_staging(self):
+        for fault in (None, 'refused', 'lost_reply', 'write_failed', 'dead', ('late', 5.0),
+                      ('partial', 60.0), 'lost_command'):
+            for start in (0.0, 300.0):
+                with self.subTest(fault=fault, start=start):
+                    rig = self.rig(start, fault)
+                    rig.unit._stage_to_toolhead(rig.lane)
+                    # What may be left is the one that logs the switch readings
+                    self.assertLessEqual(len(rig.reactor.timers), 1)
+                    rig.reactor.pause(rig.reactor.now + 16.0)
+                    self.assertEqual(rig.reactor.timers, [])
+
+    def test_r11_a_switch_read_that_raises_stays_inside_the_timer(self):
+        rig = self.rig()
+        real = rig.unit._head_switch_now
+
+        def read(lane):
+            if len(rig.conn.feeds) == 2 and rig.conn.busy():
+                raise RuntimeError('no reading')
+            return real(lane)
+        rig.unit._head_switch_now = read
+        rig.stage()
+        self.assertAtSwitch(rig)
+
+    def test_r11_a_stop_that_raises_stays_inside_the_timer(self):
+        rig = self.rig(300.0)
+        real = rig.conn.stop_feed_filament
+        failed = []
+
+        def stop(slot):
+            if len(rig.conn.feeds) == 2 and not failed:
+                failed.append(slot)
+                raise RuntimeError('port gone')
+            real(slot)
+        rig.conn.stop_feed_filament = stop
+        rig.stage()
+        self.assertEqual(failed, [0])
+        self.assertLessEqual(rig.conn.peak[0], SWITCH_MM + 40.0)
+        self.assertEqual(rig.conn.unwinds, [])
+
+    def test_a_dropped_stop_is_sent_again(self):
+        """The unit drops a stop that comes too soon after the feed."""
+        rig = self.rig(300.0)
+        real = rig.conn.stop_feed_filament
+        dropped = []
+
+        def stop(slot):
+            if len(rig.conn.feeds) == 2 and not dropped:
+                dropped.append(slot)
+                return
+            real(slot)
+        rig.conn.stop_feed_filament = stop
+        rig.stage()
+        self.assertLessEqual(rig.conn.peak[0], SWITCH_MM + 40.0)
+        self.assertEqual(rig.unit.staged, {'lane1': True})
+
+    def test_a_slot_that_never_goes_idle_is_not_crept(self):
+        rig = self.rig(300.0)
+        real = rig.conn.stop_feed_filament
+
+        def stop(slot):
+            real(slot)
+            if len(rig.conn.feeds) == 2:
+                rig.conn.stuck_busy = True
+        rig.conn.stop_feed_filament = stop
+        rig.unit._stage_to_toolhead(rig.lane)
+        self.assertGaveUp(rig, feeds=2)
+
+    def test_one_idle_reading_is_not_a_stopped_feed(self):
+        rig = Rig()
+        told = ['ready', 'busy', 'ready', 'ready', 'busy']
+        rig.conn.get_status = lambda timeout: {'status': told.pop(0), 'slots': []}
+        self.assertTrue(rig.unit._stop_until_idle(0))
+        self.assertEqual(told, ['busy'])
+
+    def test_a_rollback_on_the_counter_is_not_this_feeds(self):
+        """The reply is lost, and an eject winds the slot back before it is given
+        up on. The counter climbed for that too, but its encoder ran backwards."""
+        rig = self.rig(fault='lost_reply')
+        real = rig.conn.feed_filament
+
+        def feed(*a, **kw):
+            if len(rig.conn.feeds) == 1:
+                rig.conn._schedule(8.0, lambda: rig.conn.move(0, -1, 535.0, 100.0))
+            return real(*a, **kw)
+        rig.conn.feed_filament = feed
+        rig.stage()
+        self.assertGaveUp(rig, feeds=2)
+
+    def test_a_connection_that_drops_ends_the_staging(self):
+        """AFC's wait returns at once on a closed connection, so anything that
+        repeats it has to let time pass itself."""
+        rig = self.rig()
+        real = rig.conn.feed_filament
+
+        def feed(*a, **kw):
+            result = real(*a, **kw)
+            if len(rig.conn.feeds) == 2:
+                rig.conn.connected = False
+                rig.conn.send_command = rig.conn.get_status = gone
+            return result
+
+        def gone(*a, **kw):
+            raise Rejected('ACE2 not connected')
+        rig.conn.feed_filament = feed
+        waits = []
+        wait = rig.unit._wait_for_feed_complete
+
+        def counted(*a, **kw):
+            waits.append(rig.reactor.now)
+            if len(waits) > 200:
+                raise AssertionError('spinning without letting time pass')
+            return wait(*a, **kw)
+        rig.unit._wait_for_feed_complete = counted
+        rig.unit._stage_to_toolhead(rig.lane)
+        self.assertLess(len(waits), 200)
+        self.assertGreater(len(waits), 0)
+        self.assertEqual((rig.conn.unwinds, rig.unit.staged), ([], {}))
+
+    def test_r12_a_hub_only_staging_is_left_as_it_was(self):
+        rig = self.rig()
+        rig.unit.insert_feed_to_toolhead = False
+        timers = []
+        real = rig.conn.feed_filament
+
+        def feed(*a, **kw):
+            timers.append(len(rig.reactor.timers))
+            return real(*a, **kw)
+        rig.conn.feed_filament = feed
+        reads = []
+        rig.unit._head_switch_now = lambda lane: reads.append(rig.conn.feeds[:]) or False
+        rig.unit.prep_post_load(rig.lane, 'gcmd')
+        self.assertEqual(len(rig.conn.feeds), 2)
+        self.assertAlmostEqual(rig.conn.position(0), 330.0 + 60.0, delta=3.0)
+        self.assertEqual(timers[1], 0, 'a timer ran during the hub remainder')
+        self.assertTrue(all(len(feeds) < 2 for feeds in reads), 'the switch was read')
+        self.assertEqual(rig.reactor.timers, [])
+        self.assertTrue(rig.lane.loaded_to_hub)
+
+    def test_r13_a_late_reading_is_never_the_one_that_stops_it(self):
+        for scan in (True, False):
+            with self.subTest(scan=scan):
+                rig = self.rig(300.0) if scan else self.blind(300.0)
+                rig.lane.afc_late = rig.lane.fluidd_late = 10.0
+                rig.stage()
+                self.assertAtSwitch(rig)
+                self.assertEqual(len(rig.conn.feeds), 2 if scan else 1, 'it crept on')
+
+    def test_r13_the_message_claims_no_distance(self):
+        rig = self.rig(300.0)
+        rig.stage()
+        self.assertIn('ACE: lane1 is at its head switch, ready to load',
+                      [msg for _level, msg in rig.unit_log.lines])
+
+    def test_r14_the_three_readings_are_logged_once(self):
+        rig = Rig()
+        rig.lane.fluidd_late = 10.0
+        rig.unit._stage_to_toolhead(rig.lane)
+        ended = rig.reactor.now
+        self.assertEqual(self.switch_lines(rig), [], 'the staging waited for the log')
+        rig.reactor.pause(ended + 12.0)
+        self.assertEqual(rig.conn.feeds, [(0, 700.0, 25.0), (0, 155.0, 100.0)]
+                         + [(0, 10.0, 100.0)] * 8)
+        self.assertEqual(rig.conn.unwinds, [])
+        self.assertEqual(rig.conn.stop_calls, [])
+        self.assertAtSwitch(rig)
+        lines = self.switch_lines(rig)
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r'lane1 head switch: raw 0\.00 s, AFC \+0\.0\d s, '
+                                   r'Fluidd \+(9\.9|10\.0)\d s$')
+        self.assertEqual(rig.reactor.timers, [])
+
+    def test_r15_a_reading_that_is_missing_or_never_comes_ends_the_log(self):
+        def no_sensor(lane):
+            lane.extruder_obj.fila_tool_start = None
+
+        def dead(lane):
+            lane.dead_switch = True
+
+        def stuck(lane):
+            lane.fluidd_late = 1e9
+        for name, spoil, line in (('missing', no_sensor, 'Fluidd not seen'),
+                                  ('never', stuck, 'Fluidd not seen'), ('dead', dead, None)):
+            with self.subTest(name):
+                rig = Rig()
+                spoil(rig.lane)
+                rig.unit._stage_to_toolhead(rig.lane)
+                self.assertEqual(rig.unit.staged, {'lane1': name != 'dead'})
+                rig.reactor.pause(rig.reactor.now + 16.0)
+                self.assertEqual(rig.reactor.timers, [])
+                lines = self.switch_lines(rig)
+                self.assertEqual(len(lines), 0 if line is None else 1)
+                if line:
+                    self.assertIn(line, lines[0])
+
+    def test_r15_a_reading_left_on_from_the_last_spool_is_not_the_start(self):
+        rig = Rig()
+        fluidd = types.SimpleNamespace(filament_present=True)
+        rig.lane.extruder_obj.fila_tool_start = types.SimpleNamespace(runout_helper=fluidd)
+        rig.unit._stage_to_toolhead(rig.lane)
+        rig.reactor.pause(rig.reactor.now + 16.0)
+        self.assertEqual(len(self.switch_lines(rig)), 1)
+        self.assertIn('Fluidd not seen', self.switch_lines(rig)[0])
+
+    def test_r15_a_new_staging_ends_the_last_ones_log(self):
+        rig = Rig()
+        rig.lane.fluidd_late = 1e9
+        rig.unit._stage_to_toolhead(rig.lane)
+        self.assertEqual(len(rig.reactor.timers), 1)
+        rig.conn.moves.pop(0)
+        rig.conn.place(0, 0.0)
+        counts = []
+        real = rig.conn.feed_filament
+
+        def feed(*a, **kw):
+            counts.append(len(self.switch_lines(rig)))
+            return real(*a, **kw)
+        rig.conn.feed_filament = feed
+        rig.unit._stage_to_toolhead(rig.lane)
+        self.assertEqual(set(counts), {1}, 'the last log was still open')
+        self.assertEqual(len(rig.reactor.timers), 1)
 
 
 class FeedEndTests(unittest.TestCase):
