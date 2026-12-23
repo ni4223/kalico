@@ -23,6 +23,17 @@
 #   *** all, so Spoolman is the only source of material, colour and temps. A    *
 #   *** spool whose tag is not linked in Spoolman gets a bare lane.             *
 #
+# An insert whose tag is not read, for whatever reason, ends as an unknown
+# spool: black, 1000g, no material, no spool id. The previous spool's data is
+# never kept because a read failed. Three things are left alone: a lane with
+# `remember_spool` on, a spool the user set by hand while the read was running,
+# and a unit whose firmware has no register commands.
+#
+# The distance handed back to AFC is the most that can have moved. AFC feeds the
+# rest blind, so too little sends filament past the head switch; too much only
+# costs its stepped approach. While the scan feeds, the module watches the head
+# switch itself and stops there.
+#
 # A mid-print insert never reaches the staging feed (AFC_ACE._stage_to_toolhead
 # returns early while printing), so `afc_ace:post_insert` stays registered as
 # the only hook there - as an at-rest read it will usually miss, and it says so.
@@ -77,52 +88,56 @@
 #    sweep read before applying it. It is not built. A sweep read is attributable
 #    (only our bay moves); a parked one never is.
 #
-# 2. Inserts intermittently spend the whole staging budget and never reach the
-#    head switch - five of them on 2026-12-21, on two different lanes, while
-#    other inserts on the same build reached the switch normally. The fed
-#    arithmetic closes to the millimetre, so this is slip or a stalled feed, not
-#    a wrong constant here, but it is undiagnosed. The follow-on defect is in
-#    AFC_ACE.py (vendored, not this file): a wound-back lane is left
-#    `loaded_to_hub = True`, so the next load feeds a hub-to-switch distance the
-#    lane just disproved.
-#
-# 3. Two tags answering at once is detected and never resolved - the scan
-#    abstains and the lane keeps whatever it had. Deliberate: a wrong spool is
-#    worse than no spool. It does mean a genuinely shared field is unreadable.
+# 2. A move on the slot that is not ours, while the scan runs or brakes, can
+#    still make the credit too small: the time ceiling only covers our own feed.
+#    A `LANE_MOVE` during a staging does it. An eject during a staging pulls the
+#    filament back out from under a credit that stays. Both need AFC_ACE.py to
+#    refuse other moves on a lane that is staging.
+# 3. A spool swapped while the printer is off is not noticed: the lane comes
+#    back with what AFC saved for it, until the spool is inserted again.
+# 4. AFC feeds what is left after the scan without watching the head switch. The
+#    scan stops there, the rest of the staging does not, so a lane staged again
+#    from an unknown position can still overrun it. Also AFC_ACE.py's.
+# 5. Two tags answering at once is detected and never resolved. The lane becomes
+#    an unknown spool; a genuinely shared field is unreadable.
+# 6. A spool set by hand counts only from when the read starts. One set while AFC
+#    is still waiting for the unit, or staged beforehand with SET_NEXT_SPOOL_ID,
+#    is replaced by the unknown spool when the tag is not read. SET_FILAMENT_INFO
+#    alone is never seen as a correction: AFC does not count it as one.
 #
 # NOT PROVEN ON HARDWARE
 #
-# 4. The staging credit (`_measure_fed`) has only ever been exercised on
-#    hardware with `before > after`, which the *buggy* version also got right by
-#    luck. The `after > before` case that the fix exists for has never run on a
-#    printer, only in tests.
-# 5. The bare-lane clear has never met the case it was written for: a spool with
-#    no tag at all, inserted on a lane that still holds a previous spool's
-#    record.
-# 6. The page cross-check (`READ 0x30` against the anticollision UID) is verified
+# 7. Everything that decides the staging credit when something goes wrong: a feed
+#    that never starts, a lost reply, a lost counter reading, the stop at the
+#    head switch. Tested against a fake ACE only. A dead feed is recognised by a
+#    counter that still holds the last move's value; a unit that zeroes it and
+#    then does not move is credited by time instead, which can end in a wind-back.
+# 8. All of it rests on a slot that was stopped and reads idle not starting again.
+#    Every stop in AFC assumes the same; nobody has tested it.
+# 9. The page cross-check (`READ 0x30` against the anticollision UID) is verified
 #    on 7-byte tags only. Whether a 4-byte tag answers READ at all is unknown; if
 #    one NAKs, the probe reports `unsupported` and the read still stands.
-# 7. The remembered-UID file has not been through a restart on a printer.
+# 10. The remembered-UID file has not been through a restart on a printer.
 #
 # WORKS, BUT NOT FOR THE REASON IT WAS BUILT
 #
-# 8. Centring (`_probe_position` plus the nudge) is insurance, not a fix. It was
-#    built on multiACE's finding that a braked tag parks at the *edge* of the
-#    field and reads marginally. On this unit the braked position reads cleanly
-#    every time measured, and the nudge has never taken a step. Do not spend more
-#    effort on it; do not remove it either, since it is also the UID's second
-#    witness.
-# 9. The page read costs ~1.6s per successful insert and has no config switch to
-#    turn it off. Nothing is broken by that, but it is the obvious thing to make
-#    optional.
+# 11. Centring (`_probe_position` plus the nudge) is insurance, not a fix. It was
+#     built on multiACE's finding that a braked tag parks at the *edge* of the
+#     field and reads marginally. On this unit the braked position reads cleanly
+#     every time measured, and the nudge has never taken a step. Do not spend more
+#     effort on it; do not remove it either, since it is also the UID's second
+#     witness.
+# 12. The page read costs ~1.6s per successful insert and has no config switch to
+#     turn it off. Nothing is broken by that, but it is the obvious thing to make
+#     optional.
 #
-# LIMITS OF A NO-TAG VERDICT
+# LIMITS OF "NO TAG FOUND"
 #
-# 10. Each register-timeout recovery leaves the reader deaf for about a second,
-#     10-25mm of feed. A no-tag verdict across a scan that needed recoveries has
-#     those gaps in it, and so does one where the reader was lost past one spool
-#     revolution, which counts as the sweep. A tag that passed during a gap is
-#     missed, and its lane is cleared as tagless.
+# 13. It is said when the slot counter shows one full turn went past a reader that
+#     was being polled. Each register-timeout recovery leaves the reader deaf for
+#     about a second, 10-25mm of feed, and a loose loop of filament comes in
+#     before the spool turns at all. So the tag can have been missed. Only the
+#     message is affected: the lane is an unknown spool either way.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 from __future__ import annotations
@@ -134,7 +149,7 @@ import socket
 import struct
 import traceback
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 from urllib.parse import urljoin
 from urllib.request import Request
 
@@ -218,13 +233,33 @@ SETTLE_POLL_INTERVAL = 0.25
 SETTLE_SAMPLES_EQUAL = 2
 #: Give up waiting for stillness here and say so, rather than hanging the insert.
 SETTLE_MAX_SECONDS = 12.0
-#: What to wait instead when the unit has no counter to watch.
+#: What to wait instead when the unit has no counter to watch, and how many
+#: readings in a row have to fail before it is taken to have none. One lost reply
+#: is not that, and it is not stillness either.
 SETTLE_FALLBACK_SECONDS = 0.5
+SETTLE_NO_COUNTER_TRIES = 3
+#: Status readings in a row that must say the slot is not moving.
+IDLE_READS = 2
+#: How often the scan asks for that status once its feed could be over.
+FEED_END_POLL_SECONDS = 1.0
+#: Seconds to wait for the unit to answer a feed command. The reply comes at the
+#: start of the move, within about 0.3s; AFC's own wrapper waits length/speed +
+#: 10, which for a lost reply is longer than the whole move.
+FEED_ACK_TIMEOUT = 4.0
+#: How often the unit's status and counters are sampled until the feed is seen
+#: moving, and how long it may show no sign of moving before it is given up. AFC
+#: itself allows a feed 3s to start.
+FEED_SAMPLE_SECONDS = 0.5
+NO_START_SECONDS = 5.0
+#: The head switch check while the module feeds, and the pause before the stop it
+#: sends is sent again: the unit drops a stop that lands right after the feed.
+SWITCH_POLL_SECONDS = 0.02
+SWITCH_STOP_REPEAT_SECONDS = 0.3
 #: One full turn of filament off the spool, worst case. A 1kg spool's wound
 #: radius runs 50-100mm, so a revolution is 314-628mm of filament
 #: (RESEARCH-insert-read.md finding 12). Two things turn on it: how far the scan
 #: has to feed before a tag of ours is guaranteed to have faced the antenna, and
-#: therefore whether a no-tag verdict may clear the lane (§29). J0eB0l's 600mm
+#: therefore whether the message may say the spool has no tag. J0eB0l's 600mm
 #: `stage_scan_dist` default is a little short of the worst case; ours is not.
 SPOOL_REVOLUTION_MM = 630.0
 #: Hard cap on one move this module commands, feed or step (multiACE
@@ -280,7 +315,7 @@ BRAKE_SLIP_MM = 20.0
 #: fires. 0.5 was tried first and fires on an honest slow feed.
 COUNTER_FLOOR_FRACTION = 0.25
 
-#: What a lane holds once a scan has proved its spool has no readable tag.
+#: What a lane holds once an insert has ended without reading its spool's tag.
 #: `AFC_spool.clear_values` leaves `weight = 0`, which the UI draws as an *empty*
 #: lane - untrue, there is a full spool sitting in it that we simply cannot
 #: name. These two writes go back on after the clear so the card reads "a spool
@@ -732,6 +767,167 @@ def reader_id(name: str) -> str:
 Lookup = Tuple[str, Optional[int]]
 
 
+class Unread(NamedTuple):
+    """
+    An insert that ended without a tag. `no_tag` is the claim that the spool has
+    none, which takes a full turn past a working reader; anything short of that
+    is a tag that could not be read, and `why` says what got in the way.
+    """
+    why: str
+    no_tag: bool = False
+
+
+class FeedWatch:
+    """
+    One feed of ours, watched by two reactor timers from before it is sent.
+
+    The first samples the unit's status and the slot's counters until the feed
+    is seen moving. It has to run while the feed command is still waiting for its
+    reply: the counter keeps the last move's value, so a finished feed can read
+    the same as one that never started, and only a sample from the time it was
+    running tells them apart.
+
+    The second reads the head switch and stops the feed itself, whatever the code
+    that sent the feed is waiting for.
+    """
+    def __init__(self, module: Any, unit: Any, conn: Any, slot: int, lane: Any,
+                 length: float, speed: float) -> None:
+        self.m = module
+        self.reactor = module.reactor
+        self.unit = unit
+        self.conn = conn
+        self.slot = slot
+        self.lane = lane
+        self.length = length
+        self.speed = speed
+        self.before: Optional[Tuple[float, Optional[float]]] = None
+        self.sent = 0.0
+        # A feed of this length cannot hide between two samples closer than this
+        self.max_gap = length / speed / 2.0
+        self.moving = False         # the unit said so
+        self.changed = False        # the counters did
+        self.gap = False            # too long without a sample to know
+        self.fell = False           # the counter was restarted by another move
+        self.peak = 0.0
+        self.at_switch = False
+        self.stop_at_switch = True
+        self._sampled = 0.0
+        self._stop_at = 0.0
+        self._switch_failed = False
+        self._open = False
+        self._timers: List[Any] = []
+
+    def start(self) -> None:
+        """Call right before the feed is sent."""
+        self._open = True
+        self.sent = self._sampled = self.reactor.monotonic()
+        self._timers = [
+            self.reactor.register_timer(self._switch_timer, self.sent),
+            self.reactor.register_timer(self._sample_timer, self.sent + FEED_SAMPLE_SECONDS)]
+
+    def close(self) -> None:
+        self._open = False
+        for timer in self._timers:
+            self.reactor.unregister_timer(timer)
+        self._timers = []
+
+    # An exception out of a timer shuts Klipper down, so neither lets one through
+    def _switch_timer(self, eventtime: float) -> float:
+        if not self._open:
+            return self.reactor.NEVER
+        if self.check_switch() and self.stop_at_switch and eventtime >= self._stop_at:
+            self._stop_at = eventtime + SWITCH_STOP_REPEAT_SECONDS
+            try:
+                self.conn.stop_feed_filament(self.slot)
+            except Exception as e:
+                self.m._log("debug", f"{self.lane.name}: stop at the head switch failed: {e}")
+        return self.reactor.monotonic() + SWITCH_POLL_SECONDS
+
+    def _sample_timer(self, eventtime: float) -> float:
+        if not self._open:
+            return self.reactor.NEVER
+        self.sample()
+        if not self.quiet:
+            return self.reactor.NEVER   # it moved, or it can no longer be shown not to have
+        return self.reactor.monotonic() + FEED_SAMPLE_SECONDS
+
+    def check_switch(self) -> bool:
+        """
+        :return bool: True once the lane's head switch has seen filament
+        """
+        try:
+            if self.unit._head_switch_now(self.lane):
+                self.at_switch = True
+        except Exception as e:
+            if not self._switch_failed:
+                self._switch_failed = True
+                self.m._log("warning", f"{self.lane.name}: the head switch could not be read "
+                            f"({e}); the scan feed is not stopped by it")
+        return self.at_switch
+
+    def sample(self) -> bool:
+        """
+        One look at the unit.
+
+        :return bool: False when it did not answer, which counts as no look
+        """
+        asked = self.reactor.monotonic()
+        try:
+            moving = self.unit._slot_is_moving(self.conn.get_status(timeout=2.0), self.slot)
+        except Exception as e:
+            self.m._log("debug", f"slot {self.slot} status unavailable: {e}")
+            return False
+        self.moving = self.moving or moving
+        info = self.m._feed_info(self.unit, self.slot)
+        if info is None:
+            return False
+        if self.reactor.monotonic() - self._sampled > self.max_gap:
+            self.gap = True
+        self._sampled = asked
+        self.note(info)
+        return True
+
+    def note(self, info: Tuple[float, Optional[float]]) -> None:
+        """Take in a counter reading, whoever asked for it."""
+        if not self.changed:
+            if self.before is None or info == self.before:
+                return
+            self.changed = True
+            self.peak = info[0]
+        # Not any drop: two readings can be handed over in the wrong order
+        self.fell = self.fell or info[0] < self.peak - BRAKE_SLIP_MM
+        self.peak = max(self.peak, info[0])
+
+    def note_length(self, length: float) -> None:
+        """`note` for a reading of `length` alone."""
+        self.note((length, None if self.before is None else self.before[1]))
+
+    @property
+    def quiet(self) -> bool:
+        """No sign of motion in any sample, and no gap one could hide in."""
+        return (self.before is not None and not self.moving and not self.changed
+                and not self.gap)
+
+    def never_started(self) -> bool:
+        """
+        Every sample was quiet, up to one taken when a feed would long have been
+        running. Asked of the last sample, not of the clock: a unit that has
+        stopped answering has not said that nothing moved.
+        """
+        return self.quiet and self._sampled - self.sent >= NO_START_SECONDS
+
+    def is_ours(self, settle: Dict[str, Any]) -> bool:
+        """
+        Whether the counter a settle ended on measures this feed: it changed
+        since before the feed, nothing restarted it, and it did not run backwards.
+        """
+        after, decoder = settle.get("after"), settle.get("decoder")
+        if after is None or settle.get("capped"):
+            return False
+        self.note((after, decoder))
+        return self.changed and not self.fell and (decoder is None or decoder >= 0.0)
+
+
 class AFC_ACE2_uid:
     """
     Tag UID -> Spoolman spool for the lanes of every AFC_ACE2 unit.
@@ -762,8 +958,8 @@ class AFC_ACE2_uid:
         # scan stops and hands the rest back, which AFC then feeds at
         # `feed_speed`, exactly as it does after a tag brakes the scan early.
         # 0 disables the cap.
-        # Set it under SPOOL_REVOLUTION_MM and reads still happen, but no no-tag
-        # verdict can clear a lane any more; the scan says so each time.
+        # Set it under SPOOL_REVOLUTION_MM and reads still happen, but a miss can
+        # only ever say the tag could not be read, not that there is none.
         self.stage_scan_dist = config.getfloat("stage_scan_dist", 700.0, minval=0.0)
         # 0.1 is the rate every successful read to date was measured at, and the
         # one the live config leaves to this default. 0.02 reads too, and faster
@@ -805,11 +1001,17 @@ class AFC_ACE2_uid:
         # Lanes whose staging hook fired this insert, so the at-rest post_insert
         # read knows it has nothing to add
         self._staged: Dict[str, float] = {}
-        # Lanes this insert's scan decided have no tag at all. The scan clears
-        # them itself; this is only so post_insert can re-check that the
-        # placeholder survived the rest of the insert (`_clear_bare_lane`).
-        self._bare: Dict[str, float] = {}
+        # Lanes this insert's scan set to an unknown spool, and the lane's
+        # `_spool_request_generation` right after. Only so post_insert can
+        # re-check that the placeholder survived the rest of the insert
+        # (`_clear_bare_lane`), and tell the user's own edit from a leftover.
+        self._bare: Dict[str, int] = {}
+        # Lanes this insert's read put a tag's spool on, and `_spool_mark` right
+        # after: AFC can start one insert twice, and neither the second one's
+        # late write nor a later miss may undo a tag that was read.
+        self._tagged: Dict[str, Tuple[int, Tuple[Any, ...]]] = {}
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
+        self.printer.register_event_handler("afc_ace:connected", self._handle_connected)
         # Fires before the insert's staging feed and hands that feed over to us.
         # Cart's AFC_ACE sends (lane, ctx); J0eB0l's fork sends (lane, ctx, gcmd)
         # - this signature is deliberately two-arg, a three-arg one raises
@@ -828,6 +1030,30 @@ class AFC_ACE2_uid:
         if self.afc is not None:
             self.logger = self.afc.logger
             self._load_slot_uids()
+            # Before any unit connects: AFC does that from a callback, and puts
+            # the ACE's cached records on the lanes when it has
+            for unit in (getattr(self.afc, "units", None) or {}).values():
+                self._own_the_tags(unit, True)
+
+    def _handle_connected(self, unit: Any, reconnected: bool) -> None:
+        """
+        `afc_ace:connected`: only now is the unit's firmware known.
+        """
+        self._own_the_tags(unit, self._no_register_commands(unit) is None)
+
+    def _own_the_tags(self, unit: Any, ours: bool) -> None:
+        """
+        Tell AFC whether this module reads the unit's tags, or the ACE does.
+
+        With `_uses_firmware_rfid` on, AFC asks the ACE for the tag it last
+        recognised at every connect and insert and writes that on the lane. With
+        the factory identify off that record is an earlier spool's, and it went
+        over the data AFC had just restored from its own file. A unit without the
+        register commands has nothing but the ACE's own read, so it keeps it.
+        """
+        if (self._is_ace2(unit) and getattr(unit, "skip_factory_autostage", False)
+                and (self.stage_read or self.read_on_insert)):
+            unit._uses_firmware_rfid = not ours
 
     # Remembered UIDs (see UID_STATE_SUFFIX)
     def _state_path(self) -> Optional[str]:
@@ -1198,6 +1424,15 @@ class AFC_ACE2_uid:
         conn = getattr(unit, "_ace", None)
         if conn is None or not getattr(conn, "connected", False):
             return f"{unit.name} is not connected"
+        return self._no_register_commands(unit)
+
+    def _no_register_commands(self, unit: Any) -> Optional[str]:
+        """
+        Why the unit's firmware cannot be asked for a UID at all, None when it
+        can. On such a unit the ACE's own tag read is all a lane has, so a UID
+        that was not read says nothing about the lane's data.
+        """
+        conn = getattr(unit, "_ace", None)
         firmware = str((getattr(conn, "device_info", None) or {}).get("firmware", ""))
         if self.firmware_match not in firmware.upper():
             return (f"{unit.name} firmware {firmware or '(unknown)'} has no MFRC522 "
@@ -1374,36 +1609,43 @@ class AFC_ACE2_uid:
 
         :return str: one line for the console and AFC.log
         """
+        return self._read_and_apply(lane, seconds, apply, gcmd)[0]
+
+    def _read_and_apply(self, lane: Any, seconds: float, apply: bool,
+                        gcmd: Any) -> Tuple[str, bool]:
+        """
+        `read_and_apply`, and whether a tag of this lane's own was read.
+        """
         unit, slot = self._lane_slot(lane)
         sib_lane = self._lane_at(unit, slot ^ 1)
         msg = ""
         for _ in range(2):
             res = self.read_lane(lane, seconds)
             if res.get("error"):
-                return f"{lane.name}: {res['error']}"
+                return f"{lane.name}: {res['error']}", False
             uid = res["uid"]
             if uid is None:
                 if res.get("sibling"):
                     return (f"{lane.name}: only {res['sibling']}'s tag answered; turn "
-                            f"{lane.name}'s spool so its tag faces the reader")
+                            f"{lane.name}'s spool so its tag faces the reader"), False
                 if res.get("collided"):
                     return (f"{lane.name}: two tags answered at once (both spools of the "
-                            "pair face the reader); turn one spool a little and read again")
-                return (msg + "; " if msg else "") + f"{lane.name}: no tag answered"
+                            "pair face the reader); turn one spool a little and read again"), False
+                return (msg + "; " if msg else "") + f"{lane.name}: no tag answered", False
             self._last[lane.name] = {"uid": uid, "time": self.reactor.monotonic()}
             if not apply:
-                return f"{lane.name}: tag {uid}"
+                return f"{lane.name}: tag {uid}", True
             msg, sibling = self.apply_uid(lane, uid, sib_lane, gcmd,
                                           getattr(unit, "name", ""))
             self._last[lane.name]["spool_id"] = lane.spool_id
             if not sibling:
-                return msg
+                return msg, True
             # Seen through the shared reader: it is the sibling's tag, so read
             # again with it halted
             self._remember_uid(unit.name, slot ^ 1, uid)
             self._forget_uid(unit.name, slot)
             self._last.pop(lane.name, None)
-        return msg
+        return msg, False
 
     # Stage-feed read
     def _stage_budget(self, unit: Any, lane: Any, ctx: Dict[str, Any]) -> float:
@@ -1567,35 +1809,82 @@ class AFC_ACE2_uid:
             settled, capped, started
         """
         began = self.reactor.monotonic()
-        first = self._feed_info(unit, slot)
-        if first is None:
-            self.reactor.pause(self.reactor.monotonic() + SETTLE_FALLBACK_SECONDS)
-            return {"seconds": self.reactor.monotonic() - began, "after": None, "decoder": None,
-                    "moved": None, "settled": False, "capped": False, "started": False}
+        first: Optional[Tuple[float, Optional[float]]] = None
         last = first
         same = 0
+        failed = 0
         moving = not expect_start
         capped = False
         while True:
-            self.reactor.pause(self.reactor.monotonic() + SETTLE_POLL_INTERVAL)
             now = self._feed_info(unit, slot)
             if now is None:
-                # The counter went away mid-wait; keep the last reading we had
-                break
-            if now != last:
+                # A lost reply says nothing about the slot: ask again
+                failed += 1
+                if first is None and failed >= SETTLE_NO_COUNTER_TRIES:
+                    self.reactor.pause(self.reactor.monotonic() + SETTLE_FALLBACK_SECONDS)
+                    return {"seconds": self.reactor.monotonic() - began, "after": None,
+                            "decoder": None, "moved": None, "settled": False,
+                            "capped": False, "started": False}
+            elif first is None:
+                first = last = now
+                # A start that fell inside a lost reply cannot be waited for
+                moving = moving or failed > 0
+            elif now != last:
                 moving = True
                 same = 0
+                last = now
             elif moving:
                 same += 1
-            last = now
-            if same >= SETTLE_SAMPLES_EQUAL:
-                break
+                if same >= SETTLE_SAMPLES_EQUAL:
+                    break
             if self.reactor.monotonic() - began >= SETTLE_MAX_SECONDS:
                 capped = True
                 break
+            self.reactor.pause(self.reactor.monotonic() + SETTLE_POLL_INTERVAL)
+        if first is None or last is None:
+            return {"seconds": self.reactor.monotonic() - began, "after": None, "decoder": None,
+                    "moved": None, "settled": False, "capped": True, "started": False}
         return {"seconds": self.reactor.monotonic() - began, "after": last[0],
                 "decoder": last[1], "moved": last[0] - first[0],
                 "settled": not capped, "capped": capped, "started": moving}
+
+    def _confirm_idle(self, unit: Any, conn: Any, slot: int) -> Optional[float]:
+        """
+        Wait until the unit's status says the slot is not moving, twice running.
+
+        :return Optional[float]: when it did, None when it never would
+        """
+        began = self.reactor.monotonic()
+        idle = 0
+        while self.reactor.monotonic() - began < SETTLE_MAX_SECONDS:
+            try:
+                moving = unit._slot_is_moving(conn.get_status(timeout=2.0), slot)
+            except Exception as e:
+                self._log("debug", f"slot {slot} status unavailable: {e}")
+                moving = True
+            idle = 0 if moving else idle + 1
+            if idle >= IDLE_READS:
+                return self.reactor.monotonic()
+            self.reactor.pause(self.reactor.monotonic() + SETTLE_POLL_INTERVAL)
+        return None
+
+    @staticmethod
+    def _feed_not_sent(error: Exception) -> bool:
+        """
+        Whether a failed feed command certainly moved nothing: the unit refused
+        it, or there was no connection to send it on. A lost reply or a failed
+        write says neither, since the unit may have the command and be feeding.
+        """
+        if isinstance(error, ACETimeoutError):
+            return False
+        text = str(error)
+        return (re.search(r"^ACE2? command '\w+' failed: code=\d+", text) is not None
+                or re.fullmatch(r"ACE2? not connected", text) is not None)
+
+    def _send_feed(self, conn: Any, slot: int, length: float, speed: float) -> None:
+        conn.send_command("feed_filament",
+                          params={"index": slot, "length": length, "speed": speed},
+                          timeout=FEED_ACK_TIMEOUT)
 
     def _brake(self, unit: Any, conn: Any, slot: int, lane: Any) -> Dict[str, Any]:
         """
@@ -1642,8 +1931,9 @@ class AFC_ACE2_uid:
         direction that pushes filament past the head switch, so the whole budget
         is credited instead: a short stage only costs the stepped approach.
 
-        **The third case, and the reason this is not just the ack:** one run logged `stop accepted on try 1` and then 554mm on the
-        slot counter. So an accepted stop is necessary and not sufficient, and
+        **The third case, and the reason this is not just the ack:** one run
+        logged `stop accepted on try 1` and then 554mm on the slot counter. So an
+        accepted stop is necessary and not sufficient, and
         the two explanations left - a second feed that AFC started itself, or a
         stop the unit acked and dropped - cannot be separated by any insert,
         because both predict the 0mm a healthy unit gives. They do not need
@@ -1726,7 +2016,7 @@ class AFC_ACE2_uid:
             return out
 
     def _centre_on_read(self, unit: Any, conn: Any, slot: int, lane: Any, mfrc: Mfrc522,
-                        uid: str, room: float) -> Dict[str, Any]:
+                        uid: str, room: float, watch: FeedWatch) -> Dict[str, Any]:
         """
         Nudge the spool forward until page 0 reads cleanly twice, or give up.
 
@@ -1741,6 +2031,8 @@ class AFC_ACE2_uid:
         UID is applied - this verifies a read, it does not replace one.
 
         :param room: mm of the staging budget still unspent
+        :param watch: the scan feed's watch, whose head switch stop covers the
+            steps as well
         :return Dict[str, Any]: the last probe's fields plus steps and moved
         """
         probe = self._probe_position(mfrc, uid, lane)
@@ -1753,23 +2045,33 @@ class AFC_ACE2_uid:
             if CENTRE_STEP_MM > room - moved:
                 probe["why"] += "; no staging distance left to borrow for a step"
                 break
+            if watch.check_switch():
+                probe["why"] += "; the filament is at the head switch"
+                break
             if not self._feed_guard(lane, slot, CENTRE_STEP_MM):
                 break
+            watch.stop_at_switch = True
+            failed: Optional[Exception] = None
             try:
-                conn.feed_filament(slot, CENTRE_STEP_MM, self.stage_speed)
-                # expect_start: the move is only just commanded, so stillness
-                # does not count until the counter has moved at least once.
-                settle = self._wait_motion_settled(unit, slot, expect_start=True)
+                self._send_feed(conn, slot, CENTRE_STEP_MM, self.stage_speed)
             except Exception as e:
+                failed = e
                 probe["why"] += f"; a centring step failed ({e})"
                 self._log("debug", f"{lane.name}: centring step {steps + 1} failed ({e})")
-                break
+                if self._feed_not_sent(e):
+                    break
+            # expect_start: the move is only just commanded, so stillness does
+            # not count until the counter has moved at least once. A step whose
+            # reply was lost is long done if it ran at all.
+            settle = self._wait_motion_settled(unit, slot, expect_start=failed is None)
             steps += 1
             # Credit the larger of the two: over-reporting leaves the staging
             # short for the stepped approach, under-reporting pushes filament
             # past the head switch (see `_stage_scan`).
             stepped = settle.get("moved")
             moved += max(CENTRE_STEP_MM, 0.0 if stepped is None else float(stepped))
+            if failed is not None:
+                break
             probe = self._probe_position(mfrc, uid, lane)
         probe["steps"] = steps
         probe["moved"] = moved
@@ -1789,10 +2091,11 @@ class AFC_ACE2_uid:
                   f"{steps} step(s), {moved:.0f}mm")
         return probe
 
-    def _feed_watch(self, unit: Any, slot: int,
-                    ctx: Dict[str, Any]) -> Callable[[], bool]:
+    def _feed_watch(self, unit: Any, slot: int, ctx: Dict[str, Any],
+                    watch: FeedWatch) -> Callable[[], bool]:
         """
-        A `give_up` for the scan poll: True once the scan feed has clearly ended.
+        A `give_up` for the scan poll: True once the scan feed has clearly ended,
+        never started, or was stopped by the head switch.
 
         Stopping the poll does not stop the feed - `_stage_scan` still waits the
         feed out and measures what moved - so an early answer here costs a
@@ -1800,21 +2103,45 @@ class AFC_ACE2_uid:
 
         :return Callable: called each poll round, True to stop polling
         """
-        # Three stalled checks, not one: a reader poll can hold the serial link
-        # long enough to stall the counter briefly, but a finished feed never
-        # resumes.
-        state: Dict[str, Any] = {"at": 0.0, "last": None, "still": 0}
+        # The unit's own status ends it: asked once the feed is due to be over, or
+        # earlier when the counter has stopped. The counter alone needs three
+        # stalled checks, since a reader poll can hold the serial link long
+        # enough to stall it briefly. That is left for a unit whose status does
+        # not answer, or stays busy with something else.
+        state: Dict[str, Any] = {"at": 0.0, "last": None, "still": 0, "ask": 0.0, "idle": 0}
+        due = watch.sent + watch.length / watch.speed
+
+        def stopped(now: float) -> bool:
+            """Not moving in `IDLE_READS` status readings in a row."""
+            if now < float(state["ask"]):
+                return False
+            try:
+                moving = unit._slot_is_moving(watch.conn.get_status(timeout=2.0), slot)
+            except Exception as e:
+                self._log("debug", f"slot {slot} status unavailable: {e}")
+                moving = True
+            state["idle"] = 0 if moving else int(state["idle"]) + 1
+            state["ask"] = self.reactor.monotonic() + (FEED_END_POLL_SECONDS if moving
+                                                       else SETTLE_POLL_INTERVAL)
+            return int(state["idle"]) >= IDLE_READS
 
         def finished() -> bool:
-            if ctx.get("removed"):
+            if ctx.get("removed") or watch.at_switch or watch.never_started():
                 return True
             now = self.reactor.monotonic()
+            seen_moving = watch.moving or watch.changed
+            if seen_moving and (now >= due or int(state["still"])):
+                if stopped(now):
+                    return True
+            else:
+                state["idle"] = 0
             if now - float(state["at"]) < self.stage_progress_interval:
                 return False
             state["at"] = now
             length = self._feed_length(unit, slot)
             if length is None:
                 return False        # no counter on this firmware: time decides
+            watch.note_length(length)
             if state["last"] is not None and length - float(state["last"]) < 1.0:
                 state["still"] = int(state["still"]) + 1
             else:
@@ -1875,30 +2202,41 @@ class AFC_ACE2_uid:
         # A verdict from an earlier insert must never clear this one's lane:
         # only the scan below may set it again.
         self._bare.pop(lane.name, None)
-        blocked = self._unit_blocked(unit)
-        if blocked:
-            self._log("info", f"{lane.name}: tag not read during staging, {blocked}")
+        self._tagged.pop(lane.name, None)
+        no_commands = self._no_register_commands(unit)
+        if no_commands:
+            self._log("info", f"{lane.name}: tag not read during staging, {no_commands}")
             return
         if ctx.get("removed"):
             return
-        try:
-            self._stage_scan(unit, slot, lane, ctx)
-        except Exception as e:
-            # One line to the console, the stack to AFC.log. A reader that gives
-            # up mid-scan put **34 lines of traceback** on the operator's screen
-            # on 2026-12-22 09:36 - for a failure that costs a tag read and
-            # nothing else, since the credit is settled in `_stage_scan`'s
-            # `finally` before the exception gets here. `_log("debug", ...)`
-            # still writes to AFC.log whatever `[AFC] debug` is set to, so
-            # nothing is lost by moving it there. A warning, not an error, for
-            # the same reason: the insert carries on and nothing is damaged. A
-            # reader lost mid-feed no longer comes here at all; `_stage_scan`
-            # turns that into a verdict of its own.
-            self._log("warning", f"{lane.name}: tag read during staging failed ({e}), letting "
-                      f"AFC finish the insert [{self._stat_line()}]")
-            self._log("debug", f"{lane.name}: staging read traceback\n{traceback.format_exc()}")
+        mark = self._spool_mark(lane)
+        blocked = self._unit_blocked(unit)
+        unread: Optional[Unread]
+        if blocked:
+            unread = Unread(blocked)
+        else:
+            try:
+                unread = self._stage_scan(unit, slot, lane, ctx)
+            except Exception as e:
+                # One line to the console, the stack to AFC.log. A reader that
+                # gives up mid-scan put **34 lines of traceback** on the
+                # operator's screen on 2026-12-22 09:36 - for a failure that
+                # costs a tag read and nothing else, since the credit is settled
+                # before the exception gets here. `_log("debug", ...)` still
+                # writes to AFC.log whatever `[AFC] debug` is set to.
+                unread = Unread(f"the read failed ({e}), letting AFC finish the insert")
+                self._log("debug", f"{lane.name}: staging read traceback "
+                          f"[{self._stat_line()}]\n{traceback.format_exc()}")
+        if unread is None or ctx.get("removed"):
+            return
+        if unit._slot_reports_empty(slot):
+            ctx["removed"] = True
+            self._log("info", f"{lane.name}: spool removed during the scan")
+            return
+        self._leave_unknown(lane, unit, slot, mark, unread)
 
-    def _stage_scan(self, unit: Any, slot: int, lane: Any, ctx: Dict[str, Any]) -> None:
+    def _stage_scan(self, unit: Any, slot: int, lane: Any,
+                    ctx: Dict[str, Any]) -> Optional[Unread]:
         """
         Poll the tag parked, then scan across a feed we issue ourselves.
 
@@ -1909,11 +2247,15 @@ class AFC_ACE2_uid:
         and the remainder is handed back for AFC to feed at `feed_speed`, the
         same hand-back a tag read mid-feed already leaves behind.
 
-        `ctx['fed']` is biased *high*: over-reporting leaves the
+        `ctx['fed']` is **the most that can have moved**: the commanded distance,
+        made smaller only by proof (`_credit_feed`). Over-reporting leaves the
         staging short and the stepped approach that follows (up to
         `load_approach_length + insert_feed_extra`, 300 mm here) picks it up,
         while under-reporting would push filament past the head switch, which
         nothing downstream stops.
+
+        :return Optional[Unread]: why no tag of this lane's was read, None when
+            one was, or when the spool is out again
         """
         # First, before `_stat_reset`: this runs inline from the hook, but every
         # `reactor.pause` in the poll and the brake yields, so the staging hook
@@ -1926,16 +2268,13 @@ class AFC_ACE2_uid:
         # length of its staging and refuses a second one before this hook.
         reader_key = (unit.name, slot >> 1)
         if reader_key in self._busy:
-            self._log("info", f"{lane.name}: tag not read during staging, the reader is busy "
-                      "with another read")
-            return
+            return Unread("the reader is busy with another read")
         # Before anything that can fail: a scan that dies still reports its
         # numbers, and they are this scan's rather than the last one's.
         self._stat_reset()
         budget = self._stage_budget(unit, lane, ctx)
         if budget <= 1.0:
-            self._log("warning", f"{lane.name}: no staging distance to scan across")
-            return
+            return Unread("there is no staging distance to scan across")
         # What the *scan* feeds, as against what AFC was going to stage. A read
         # needs one spool revolution; the staging distance is whatever the bowden
         # makes it. Feed the smaller of the two and credit it, and AFC stages
@@ -1952,7 +2291,7 @@ class AFC_ACE2_uid:
             self._log("error", f"{lane.name}: refusing a {budget:.0f}mm staging distance on slot "
                       f"{slot} - over {BUDGET_MAX_MM:.0f}mm (corrupted distance accounting?); "
                       "no scan, and nothing credited")
-            return
+            return Unread("the staging distance makes no sense, so nothing was scanned")
         scan = min(budget, self.stage_scan_dist) if self.stage_scan_dist > 0.0 else budget
         if scan < budget:
             self._log("debug", f"{lane.name}: scanning the first {scan:.0f}mm of the "
@@ -1961,25 +2300,16 @@ class AFC_ACE2_uid:
         conn = unit._ace
         sib_lane, sib_uid = self._sibling_uid(unit, slot)
         exclude = {sib_uid} if sib_uid else set()
-        speed = self.stage_speed
         uid: Optional[str] = None
+        unread: Optional[Unread] = None
         seen: List[str] = []
-        fed = 0.0
-        feeding = False
-        start = 0.0
-        # Set only once the whole budget has been commanded and waited out, or
-        # the reader was lost after the counter had passed a revolution; the
-        # bare-lane clear below turns on it
-        swept = False
-        # The reader given up for lost during the feed, and how far the slot
-        # counter says the scan had fed by then (None when it did not say)
-        lost: Optional[ACETimeoutError] = None
-        polled: Optional[float] = None
-        before: Optional[float] = None
         self._busy.add(reader_key)
         self._collided = False
         try:
             with self._suppress_assist(unit, slot), self._reader(unit, slot) as (_link, mfrc):
+                # The reader answered, so one failed at-rest read later on does
+                # not mean this firmware has no register commands
+                self._reg_ok[unit.name] = conn
                 # Free: the tag may be sitting on the antenna already. With
                 # identify off nothing has turned the spool, so keep it short.
                 if self.stage_parked_seconds > 0.0:
@@ -2023,194 +2353,33 @@ class AFC_ACE2_uid:
                                   "the feed for this lane's own")
                         uid = None
                 if uid is None:
-                    unit._wait_for_ace_ready(timeout=unit.prep_ready_timeout)
+                    ready = unit._wait_for_ace_ready(timeout=unit.prep_ready_timeout)
                     if unit._slot_reports_empty(slot):
                         ctx["removed"] = True
                         self._log("info", f"{lane.name}: spool removed before the scan feed")
-                        return
-                    ctx["active"] = True
-                    start = self.reactor.monotonic()
-                    before = self._feed_length(unit, slot)
-                    if not self._feed_guard(lane, slot, scan):
-                        # Nothing fed, nothing credited: AFC stages the lot
-                        return
-                    conn.feed_filament(slot, scan, speed)
-                    feeding = True
-                    # Outer bound only; the fed counter is what normally ends
-                    # the poll, since the unit's real rate is not the commanded
-                    # one and guessing it either cuts the sweep short or idles.
-                    window = scan / (speed * self.stage_rate_factor) + self.stage_timeout_margin
-                    try:
-                        uid = self._poll_for_uid(mfrc, window, exclude, seen,
-                                                 interval=self.stage_poll_interval,
-                                                 give_up=self._feed_watch(unit, slot, ctx))
-                    except ACETimeoutError as e:
-                        # The reader is gone (MAX_REG_TIMEOUT_RECOVERIES spent),
-                        # but the spool may already have turned past it. Handled
-                        # below rather than raised, so that case still gets a
-                        # verdict.
-                        lost = e
-                    elapsed = self.reactor.monotonic() - start
-                    if lost is not None:
-                        # How far the spool had turned while the reader was
-                        # still polling: the slot counter, read now, before the
-                        # brake adds its own coast. Only the counter earns the
-                        # sweep claim. The staging credit is biased high on
-                        # purpose, for the head switch, and a bare verdict needs
-                        # the opposite bias, so a time estimate never earns it.
-                        # Nor does a reading past what the commanded speed could
-                        # have fed in the time: that is the previous move's
-                        # number, which the counter holds until this one
-                        # overwrites it.
-                        at_loss = self._feed_length(unit, slot)
-                        if at_loss is not None and 0.0 <= at_loss <= min(elapsed * speed, scan):
-                            polled = at_loss
-                        swept = polled is not None and polled >= SPOOL_REVOLUTION_MM
-                        # Stop now: what is left of the feed would go past a
-                        # reader that is no longer polling, and AFC feeds the
-                        # remainder faster anyway. Credited exactly as a read
-                        # that brakes the feed is.
-                        settle = self._brake(unit, conn, slot, lane)
-                        feeding = False
-                        fed = self._measure_fed(unit, slot, before, elapsed, speed, scan,
-                                                lane, after=settle.get("after"))
-                        fed = self._credit_after_brake(settle, fed, scan, lane)
-                        self._log("debug", f"{lane.name}: the reader stopped answering "
-                                  + (f"{polled:.0f}mm into the {scan:.0f}mm scan feed"
-                                     if polled is not None else
-                                     "at an unmeasured point in the scan feed")
-                                  + f" ({lost}); "
-                                  + ("past one spool revolution, so it counts as a full sweep"
-                                     if swept else "not a full sweep, so no verdict"))
-                    elif uid is not None:
-                        # Brake, then read the counter once the slot is really
-                        # at rest - not at a fixed 0.5s after the stop, which
-                        # is how an earlier build credited 223mm of a longer move.
-                        settle = self._brake(unit, conn, slot, lane)
-                        feeding = False
-                        fed = self._measure_fed(unit, slot, before, elapsed, speed, scan,
-                                                lane, after=settle.get("after"))
-                        fed = self._credit_after_brake(settle, fed, scan, lane)
-                        # Only now, with the scan feed measured and credited:
-                        # the unit's counters reset per move, so a centring step
-                        # overwrites the reading `_measure_fed` needs and its own
-                        # distance has to be added on separately.
-                        centred = self._centre_on_read(unit, conn, slot, lane, mfrc, uid,
-                                                       budget - fed)
-                        fed = min(fed + float(centred["moved"]), budget)
+                        return None
+                    if ready:
+                        ctx["active"] = True
+                        uid, unread = self._scan_feed(unit, conn, slot, lane, mfrc, ctx, scan,
+                                                      budget, exclude, seen)
                     else:
-                        # No tag, so nothing braked the feed: the whole budget
-                        # was commanded as one move and this waits for that move
-                        # to finish, so the budget went in by construction and
-                        # the counter is not consulted at all. A wait that comes
-                        # back False - the motor never reported starting, or the
-                        # move outlasted its bound - is the unclear case, which
-                        # credits the budget as well: over-crediting only shortens
-                        # AFC's stepped approach, while under-crediting is what
-                        # fed 590mm past the head switch into the toolhead.
-                        ran = unit._wait_for_feed_complete(slot, scan, speed)
-                        feeding = False
-                        fed = scan
-                        # The whole scan distance went past the antenna with the
-                        # reader polling throughout. That earns the full-sweep
-                        # claim - a tag of our own would have faced the reader at
-                        # some point in it - only if the distance covers a
-                        # revolution of the spool; under that the tag can simply
-                        # have stayed on the far side the whole way. This is the
-                        # only path that earns the claim at all, and it is what
-                        # the bare-lane clear below turns on.
-                        swept = scan >= SPOOL_REVOLUTION_MM
-                        self._log("debug", f"{lane.name}: the scan fed its whole "
-                                  f"{scan:.0f}mm as one move and "
-                                  f"{'it completed' if ran else 'the unit did NOT confirm it'}; "
-                                  f"crediting it (counter before={before}, "
-                                  f"{elapsed:.1f}s elapsed)"
-                                  + ("" if swept else f", but {scan:.0f}mm is under one spool "
-                                     f"revolution ({SPOOL_REVOLUTION_MM:.0f}mm) so this cannot "
-                                     "say the lane is bare"))
+                        # Whatever keeps the unit busy may be a move on this
+                        # slot; a feed of ours would go on top of it
+                        unread = Unread(f"{unit.name} did not become ready")
         finally:
-            try:
-                if feeding:
-                    # The scan broke with filament moving: stop it and still
-                    # credit what went in, or AFC stages the whole budget again
-                    # on top.
-                    try:
-                        broke = self._brake(unit, conn, slot, lane)
-                        fed = self._measure_fed(unit, slot, before,
-                                                self.reactor.monotonic() - start, speed, scan,
-                                                lane, after=broke.get("after"))
-                        fed = self._credit_after_brake(broke, fed, scan, lane)
-                    except Exception as e:
-                        # Credit all of it rather than guess low: a short stage
-                        # ends in the stepped approach or a wind-back, an
-                        # over-long one pushes filament past the head switch.
-                        fed = scan
-                        self._log("error", f"{lane.name}: could not close the scan feed off "
-                                  f"cleanly ({e}); crediting the whole {scan:.0f}mm it was fed")
-                if fed > 0.0:
-                    ctx["fed"] = fed
-                    ctx["done"] = True
-            finally:
-                # Given up last, and whatever happened above: the scan owns the
-                # reader until it is done. The closing brake waits on the slot,
-                # so it yields to the reactor, and the other lane's staging hook
-                # landing in that yield has to still find the reader claimed -
-                # let in, its scan resets `_collided` and the counters before
-                # the verdict below reads them.
-                self._busy.discard(reader_key)
+            # Given up last, and whatever happened above: the scan owns the
+            # reader until it is done. The closing brake waits on the slot,
+            # so it yields to the reactor, and the other lane's staging hook
+            # landing in that yield has to still find the reader claimed -
+            # let in, its scan resets `_collided` and the counters before
+            # `_scan_feed` has read them.
+            self._busy.discard(reader_key)
+        self._log_scan_numbers(lane, float(ctx.get("fed") or 0.0), scan)
         if uid is None:
-            # Whether the lane may be cleared turns on **how far we fed**, not
-            # on which other tag answered. `swept` is set only by the path that
-            # commanded the whole budget and waited the move out, so:
-            #
-            #  - a verdict with `swept` means the spool turned its full sweep
-            #    with the reader polling and nothing of ours ever answered. That
-            #    is the same evidence whether or not the neighbour's tag also
-            #    came back - its UID is excluded and HLTA'd on every attempt, so
-            #    it is not what kept ours out. The printer showed this on
-            #    2026-12-21 05:40: 740mm swept, 30 attempts, 42s, and an earlier
-            #    blanket "sibling tag seen, never clear" rule refused to clear
-            #    the stale record;
-            #  - a verdict without it never turned the spool - a parked hit, a
-            #    scan the reader was too busy to run, a spool pulled back out -
-            #    and must leave the lane alone.
-            #
-            # A collision is the one full-sweep outcome that still clears
-            # nothing: two tags answering at once means one of them may be ours,
-            # unidentified.
-            #
-            # A reader lost mid-feed is a full sweep only when the slot counter
-            # had already passed a revolution (set above). Short of that it is
-            # "we got no answer", not "this spool has no tag".
-            if lost is not None and not swept:
-                where = (f"{polled:.0f}mm into the scan, under one spool revolution "
-                         f"({SPOOL_REVOLUTION_MM:.0f}mm)" if polled is not None else
-                         "at a point the slot counter could not confirm")
-                self._log("warning", f"{lane.name}: tag not read - the reader stopped answering "
-                          f"{where}, so the lane keeps its filament data")
-                self._log_scan_numbers(lane, fed, scan)
-                return
-            cleared = swept and not self._collided and self._mark_bare(lane)
-            if cleared:
-                # Now, not at `post_insert`: this is the moment the tagged path
-                # writes its spool to the lane, so it is the moment a tagless
-                # one gets its placeholder. Waiting left the previous spool's
-                # card on screen for the rest of the insert - 28 seconds of it
-                # on 2026-12-21, after the console had said the lane was cleared.
-                self._clear_bare_lane(lane, unit, slot)
-            suffix = (" and its filament data cleared to an unknown spool"
-                      if cleared else "")
+            unread = unread or Unread("the scan did not finish")
             if sib_uid and sib_uid in seen:
-                self._log("info", f"{lane.name}: only {sib_lane.name}'s tag answered across "
-                          f"{fed:.0f}mm of staging; lane left bare{suffix}")
-            elif self._collided:
-                self._log("info", f"{lane.name}: two tags answered at once across {fed:.0f}mm "
-                          f"of staging; lane left bare")
-            else:
-                self._log("info", f"{lane.name}: no tag answered across {fed:.0f}mm of staging "
-                          f"(scanned {scan:.0f}mm of {budget:.0f}mm); lane left bare{suffix}")
-            self._log_scan_numbers(lane, fed, scan)
-            return
+                unread = unread._replace(why=f"{unread.why} (only {sib_lane.name}'s tag answered)")
+            return unread
         self._remember_uid(unit.name, slot, uid)
         try:
             unit._slot_inventory[slot]["uid"] = uid
@@ -2225,12 +2394,224 @@ class AFC_ACE2_uid:
             self._remember_uid(unit.name, slot ^ 1, uid)
             self._forget_uid(unit.name, slot)
             self._last.pop(lane.name, None)
+            return Unread(f"only {sib_lane.name}'s tag answered")
+        # A hook turned away while this scan ran must not have the last word
+        self._bare.pop(lane.name, None)
+        if lane.spool_id:
+            self._tagged[lane.name] = self._spool_mark(lane)
         # The one line a normal insert leaves in the console: `msg` from
         # apply_uid already says whether the tag was read and which spool
-        # arrived. Everything measured about the scan goes to the debug line
-        # below, which AFC.log keeps either way.
+        # arrived. Everything measured about the scan went to the debug line
+        # above, which AFC.log keeps either way.
         self._log("info", msg)
-        self._log_scan_numbers(lane, fed, scan)
+        return None
+
+    def _scan_feed(self, unit: Any, conn: Any, slot: int, lane: Any, mfrc: Mfrc522,
+                   ctx: Dict[str, Any], scan: float, budget: float, exclude: Set[str],
+                   seen: List[str]) -> Tuple[Optional[str], Optional[Unread]]:
+        """
+        Feed `scan` mm past the reader, polling it, and leave the slot stopped.
+
+        However it ends, `ctx['fed']` is set to the most that can have moved. A
+        feed the head switch stopped counts as the whole staging: the filament is
+        where AFC wants it, and there is nothing left to add.
+
+        :return tuple: (UID or None, why there is none)
+        """
+        speed = self.stage_speed
+        watch = FeedWatch(self, unit, conn, slot, lane, scan, speed)
+        if watch.check_switch():
+            ctx.update(fed=budget, done=True)
+            return None, Unread("the filament is already at the head switch")
+        if not self._feed_guard(lane, slot, scan):
+            # Nothing fed, nothing credited: AFC stages the lot
+            return None, Unread("the scan distance makes no sense, so nothing was scanned")
+        watch.before = self._feed_info(unit, slot)
+        uid: Optional[str] = None
+        lost: Optional[ACETimeoutError] = None
+        fed = 0.0
+        feeding = True
+        watch.start()
+        try:
+            try:
+                self._send_feed(conn, slot, scan, speed)
+            except Exception as e:
+                if self._feed_not_sent(e):
+                    feeding = False
+                    return None, Unread(f"the scan feed was refused ({e})")
+                self._log("debug", f"{lane.name}: no answer to the scan feed ({e}); it may be "
+                          "running, so the scan goes on")
+            # Spool that turned before the first poll was not looked at
+            missed = (self.reactor.monotonic() - watch.sent) * speed
+            # Outer bound only; the fed counter is what normally ends
+            # the poll, since the unit's real rate is not the commanded
+            # one and guessing it either cuts the sweep short or idles.
+            window = scan / (speed * self.stage_rate_factor) + self.stage_timeout_margin
+            try:
+                uid = self._poll_for_uid(mfrc, window, exclude, seen,
+                                         interval=self.stage_poll_interval,
+                                         give_up=self._feed_watch(unit, slot, ctx, watch))
+            except ACETimeoutError as e:
+                # The reader is gone (MAX_REG_TIMEOUT_RECOVERIES spent), but the
+                # spool may already have turned past it, so this still gets a
+                # verdict of its own.
+                lost = e
+            dead = uid is None and watch.never_started()
+            turned = None if uid is not None or dead else self._turned(unit, slot, watch, scan)
+            if turned is not None:
+                turned = max(turned - missed, 0.0)
+            if lost is not None:
+                self._log("debug", f"{lane.name}: the reader stopped answering "
+                          + (f"{turned:.0f}mm into the {scan:.0f}mm scan feed"
+                             if turned is not None else
+                             "at an unmeasured point in the scan feed") + f" ({lost})")
+            if (uid is None and lost is None and not dead and not watch.at_switch
+                    and not ctx.get("removed")):
+                # Nothing braked the feed, so make sure it is over. AFC's own
+                # wait first wants to see the slot move, and spends 3s on a feed
+                # that has already ended: only for one that has not.
+                ran = (self._confirm_idle(unit, conn, slot) is not None
+                       or unit._wait_for_feed_complete(slot, scan, speed))
+                self._log("debug", f"{lane.name}: the {scan:.0f}mm scan feed ran out and "
+                          f"{'it completed' if ran else 'the unit did NOT confirm it'} "
+                          f"(counter before={watch.before})")
+                settle = self._wait_motion_settled(unit, slot)
+                fed = self._credit_feed(unit, conn, slot, lane, watch, settle, scan)
+            else:
+                fed = self._stop_and_credit(unit, conn, slot, lane, watch, scan)
+            feeding = False
+            if uid is not None and not watch.at_switch:
+                # Only now, with the scan feed measured and credited: the unit's
+                # counters reset per move, so a centring step overwrites the
+                # reading the credit needs and its own distance has to be added
+                # on separately.
+                centred = self._centre_on_read(unit, conn, slot, lane, mfrc, uid,
+                                               budget - fed, watch)
+                fed = min(fed + float(centred["moved"]), budget)
+            if uid is not None:
+                return uid, None
+            return None, self._why_unread(dead, lost is not None, watch.at_switch, turned)
+        finally:
+            try:
+                if feeding:
+                    # The scan broke with filament moving: stop it and still
+                    # credit what went in, or AFC stages the whole budget again
+                    # on top.
+                    try:
+                        fed = self._stop_and_credit(unit, conn, slot, lane, watch, scan)
+                    except Exception as e:
+                        # Credit all of it rather than guess low: a short stage
+                        # ends in the stepped approach or a wind-back, an
+                        # over-long one pushes filament past the head switch.
+                        fed = scan
+                        self._log("error", f"{lane.name}: could not close the scan feed off "
+                                  f"cleanly ({e}); crediting the whole {scan:.0f}mm it was fed")
+            finally:
+                watch.close()
+                if watch.at_switch:
+                    fed = budget
+                    self._log("debug", f"{lane.name}: the scan feed was stopped at the head "
+                              "switch, so the staging is done")
+                if fed > 0.0:
+                    ctx["fed"] = fed
+                    ctx["done"] = True
+
+    def _turned(self, unit: Any, slot: int, watch: FeedWatch, scan: float) -> Optional[float]:
+        """
+        How far the scan feed has turned the spool, for the no-tag verdict only.
+
+        Asked before any brake adds its coast, and biased the other way from the
+        staging credit: a number that may not be this feed's is no number. The
+        counter holds the previous move's distance until this move overwrites it,
+        so it has to have changed since before the feed, and it cannot be past
+        what the commanded speed could have fed in the time.
+
+        :return Optional[float]: mm, None when nothing measured it
+        """
+        length = self._feed_length(unit, slot)
+        if length is None:
+            return None
+        watch.note_length(length)
+        most = min((self.reactor.monotonic() - watch.sent) * self.stage_speed, scan)
+        if not watch.changed or watch.fell or not 0.0 <= length <= most:
+            return None
+        return length
+
+    @staticmethod
+    def _full_turn(turned: Optional[float]) -> bool:
+        return turned is not None and turned >= SPOOL_REVOLUTION_MM
+
+    def _why_unread(self, dead: bool, lost: bool, at_switch: bool,
+                    turned: Optional[float]) -> Unread:
+        """
+        Name a scan that read no tag. "No tag" needs the spool to have made a
+        full turn past the reader, and no two tags answering together: one of
+        those may be ours.
+        """
+        if dead:
+            return Unread("the scan feed never started")
+        if self._collided:
+            return Unread("two tags answered at once")
+        if self._full_turn(turned):
+            return Unread(f"no tag found in {turned:.0f}mm of scanning", no_tag=True)
+        if lost:
+            return Unread("the reader stopped answering "
+                          + (f"{turned:.0f}mm into the scan" if turned is not None else
+                             "at a point the slot counter could not confirm"))
+        if at_switch:
+            return Unread("the filament reached the head switch first")
+        if turned is None:
+            return Unread("the ACE did not confirm how far the spool turned")
+        return Unread(f"the reader only saw {turned:.0f}mm go by, under one spool revolution "
+                      f"({SPOOL_REVOLUTION_MM:.0f}mm)")
+
+    def _stop_and_credit(self, unit: Any, conn: Any, slot: int, lane: Any, watch: FeedWatch,
+                         scan: float) -> float:
+        """
+        Brake the scan feed and say how much of it to credit.
+        """
+        settle = self._brake(unit, conn, slot, lane)
+        # Accepted: the switch need not go on stopping a slot that has stopped
+        watch.stop_at_switch = not settle["accepted"]
+        fed = self._credit_feed(unit, conn, slot, lane, watch, settle, scan)
+        if fed <= 0.0:
+            return fed
+        return self._credit_after_brake(settle, fed, scan, lane)
+
+    def _credit_feed(self, unit: Any, conn: Any, slot: int, lane: Any, watch: FeedWatch,
+                     settle: Dict[str, Any], scan: float) -> float:
+        """
+        The most the scan feed can have moved, once it is over.
+
+        - Nothing, when the unit took a stop, is idle, and not one sample since
+          the feed was sent showed any motion.
+        - The slot counter, when it is this feed's.
+        - Otherwise what the commanded speed could have fed by the time the slot
+          was confirmed idle, or the whole scan if it never was.
+
+        Both of the first two rest on one assumption, the same one every stop in
+        AFC makes: a slot that was stopped and reads idle does not start again.
+        The third also assumes nothing but this feed moved the slot.
+        """
+        idle = self._confirm_idle(unit, conn, slot)
+        if idle is None or settle.get("capped"):
+            self._log("debug", f"{lane.name}: slot {slot} was never confirmed still, so the "
+                      f"whole {scan:.0f}mm scan is credited")
+            return scan
+        if (settle.get("accepted") and watch.quiet and watch.sample()
+                and watch.never_started()):
+            self._log("debug", f"{lane.name}: the scan feed never started: no motion in "
+                      f"{idle - watch.sent:.1f}s and the counter still reads "
+                      f"{watch.before}, so nothing is credited")
+            return 0.0
+        ours = watch.is_ours(settle)
+        if watch.fell:
+            self._log("debug", f"{lane.name}: another move ran on slot {slot} during the scan, "
+                      f"so the whole {scan:.0f}mm is credited")
+            return scan
+        return self._measure_fed(unit, slot, watch.before and watch.before[0],
+                                 idle - watch.sent, self.stage_speed, scan, lane,
+                                 after=settle["after"] if ours else None)
 
     def _log_scan_numbers(self, lane: Any, fed: float, scan: float) -> None:
         """
@@ -2244,35 +2625,111 @@ class AFC_ACE2_uid:
         self._log("debug", f"{lane.name}: read {fed:.0f}mm into the {scan:.0f}mm "
                   f"scan feed [{self._stat_line()}]")
 
-    def _mark_bare(self, lane: Any) -> bool:
-        """
-        May this lane be emptied, and note that it was, for the re-check in
-        `_handle_post_insert`. The emptying itself happens straight away, in
-        `_clear_bare_lane`.
+    #: The lane fields that say which spool it holds. Weight is not one of them.
+    IDENTITY = ("spool_id", "material", "color", "spool_vendor", "filament_name", "filament_id",
+                "extruder_temp", "bed_temp")
 
-        :return bool: True when the lane's filament data is to be cleared, so
-            the scan's own console line can say so
+    def _spool_mark(self, lane: Any) -> Tuple[int, Tuple[Any, ...]]:
         """
+        What the lane shows now, to compare against with `_set_by_hand`.
+        """
+        return (getattr(lane, "_spool_request_generation", 0),
+                tuple(getattr(lane, field, None) for field in self.IDENTITY))
+
+    def _set_by_hand(self, lane: Any, mark: Tuple[int, Tuple[Any, ...]]) -> bool:
+        """
+        Whether somebody has set the lane's spool since the mark was taken.
+
+        AFC counts `_spool_request_generation` up on each of its own commands
+        that set a lane's spool, colour, material or temperatures, and not when
+        it applies the ACE's cached record by itself. The count alone is not
+        enough: a spool id Spoolman could not look up counts too and sets nothing.
+        """
+        generation, fields = self._spool_mark(lane)
+        return generation != mark[0] and (fields != mark[1] or bool(fields[0]))
+
+    def _wears_its_tag(self, lane: Any) -> bool:
+        """
+        Whether the lane still has the spool its tag named in this insert.
+
+        A new insert starts with AFC clearing the lane, so this never vouches
+        for the spool before it.
+        """
+        mark = self._tagged.get(lane.name)
+        generation, fields = self._spool_mark(lane)
+        return mark is not None and mark[0] == generation and mark[1][0] == fields[0]
+
+    def _restore_tagged(self, lane: Any) -> None:
+        """
+        Put the tag's spool back when AFC wrote over it during the insert.
+
+        A second insert AFC started for the same spool clears the lane, or puts
+        the ACE's cached record on it, without counting
+        `_spool_request_generation` up. Whatever the user set does count, and
+        stays.
+        """
+        mark = self._tagged.get(lane.name)
+        if mark is None or not getattr(lane, "prep_state", False):
+            return
+        generation, fields = self._spool_mark(lane)
+        # Not the names and ids: SET_FILAMENT_INFO sets those without counting
+        written = ("spool_id", "material", "color", "extruder_temp", "bed_temp")
+        changed = [name for name, was, now in zip(self.IDENTITY, mark[1], fields)
+                   if name in written and was != now]
+        if generation != mark[0] or not changed:
+            return
+        spool_id = mark[1][0]
+        if self.afc.spool.set_spoolID(lane, spool_id, gcmd="callback"):
+            self._tagged[lane.name] = self._spool_mark(lane)
+            self._log("debug", f"{lane.name}: {', '.join(changed)} overwritten during the "
+                      f"insert; spool {spool_id} from the tag set again")
+        else:
+            self._log("warning", f"{lane.name}: the filament data of spool {spool_id} was "
+                      "overwritten during the insert and could not be set again")
+
+    def _leave_unknown(self, lane: Any, unit: Any, slot: int,
+                       mark: Tuple[int, Tuple[Any, ...]], unread: Unread) -> None:
+        """
+        End an insert whose tag was not read: the lane shows an unknown spool,
+        never the previous one's data, and the console gets its one line.
+
+        :param mark: `_spool_mark` from the start of the insert's read
+        """
+        if not getattr(lane, "prep_state", False):
+            self._log("info", f"{lane.name}: the spool is out again, tag not read")
+            return
         if getattr(lane, "remember_spool", False):
             # The user has asked AFC to keep this lane's spool across inserts.
             # Clearing would override their own switch, and `remember_spool`
             # is why this needs no option of its own.
-            return False
-        self._bare[lane.name] = self.reactor.monotonic()
-        return True
+            outcome = "the lane keeps its spool (remember_spool is on)"
+        elif self._wears_its_tag(lane):
+            outcome = f"the lane keeps spool {lane.spool_id}, read from its tag in this insert"
+        elif self._set_by_hand(lane, mark):
+            outcome = "the lane keeps the spool that was set by hand"
+        elif self._clear_bare_lane(lane, unit, slot):
+            self._bare[lane.name] = getattr(lane, "_spool_request_generation", 0)
+            outcome = "lane set to an unknown spool"
+        else:
+            outcome = "the lane still shows its old filament data"
+        if unread.no_tag:
+            self._log("info", f"{lane.name}: {unread.why}; {outcome}")
+        else:
+            self._log("warning", f"{lane.name}: the tag could not be read, {unread.why}; "
+                      f"{outcome}")
 
-    def _clear_bare_lane(self, lane: Any, unit: Any, slot: int) -> None:
+    def _clear_bare_lane(self, lane: Any, unit: Any, slot: int) -> bool:
         """
-        Empty a lane whose spool has no readable tag: material, colour, vendor,
+        Empty a lane whose spool's tag was not read: material, colour, vendor,
         weight and both temperatures, not just the spool id - then put back the
         one thing that is still true, which is that a full spool is sitting in
         the lane. See `BARE_COLOR`/`BARE_WEIGHT` for why the lane ends up black
         at 1000g with no material instead of blank at 0g.
 
-        **Called from the scan, the moment it returns its no-tag verdict** - the
-        same point in the insert at which a tag that *did* read has its spool
-        written to the lane. An earlier build deferred this to
-        `afc_ace:post_insert` and the lane went on showing the previous spool
+        **Called the moment the scan ends without a tag** - the same point in the
+        insert at which a tag that *did* read has its spool written to the lane.
+        An earlier build deferred this to `afc_ace:post_insert` and the lane went
+        on showing the previous spool
         for the rest of the insert: on .195, 08:00:04 to 08:00:32, 28 seconds of
         `Anycubic PLA #003594` after the console had already said the lane was
         cleared.
@@ -2299,10 +2756,12 @@ class AFC_ACE2_uid:
         `_handle_post_insert` still re-checks the lane afterwards and writes the
         placeholder again if anything got through, so a future AFC that reorders
         those lines degrades to the old late card rather than to a wrong one.
+
+        :return bool: True when the lane now shows an unknown spool
         """
         spool = getattr(self.afc, "spool", None)
         if spool is None:
-            return
+            return False
         try:
             spool.clear_values(lane)
         except Exception as e:
@@ -2310,7 +2769,7 @@ class AFC_ACE2_uid:
             # alone so the firmware's record is at least self-consistent.
             self._log("error", f"{lane.name}: no tag was read but its filament data could "
                       f"not be cleared ({e})")
-            return
+            return False
         # The spool itself is real and full; only its identity is unknown. Say
         # that, rather than leaving a card that reads as an empty lane.
         try:
@@ -2339,10 +2798,11 @@ class AFC_ACE2_uid:
         except Exception as e:
             self._log("error", f"{lane.name}: filament data cleared but AFC vars could not "
                       f"be saved ({e}); it will come back on the next restart")
-        self._log("debug", f"{lane.name}: no tag, so spool id, material, colour, vendor, "
+        self._log("debug", f"{lane.name}: tag not read, so spool id, material, colour, vendor, "
                   f"weight and temperatures were cleared and the lane set to an unknown "
                   f"spool ({BARE_COLOR}, {BARE_WEIGHT:.0f}g, no material)"
                   f"{'; the firmware tag watch was cancelled' if watch is not None else ''}")
+        return True
 
     def _looks_bare(self, lane: Any) -> bool:
         """
@@ -2366,23 +2826,22 @@ class AFC_ACE2_uid:
         How far the scan feed actually went.
 
         The unit's own per-slot `length` counter (`get_feed_info`) is the
-        measurement and is used whenever it answers; nothing else reports the
-        distance of a move in progress. Elapsed time is only a fallback, and a
-        poor one: the real rate is well under the commanded one, so
-        `elapsed * speed` over-states the distance. That is the safer way to be
-        wrong - over-stating leaves the staging short for the stepped approach
-        to finish, under-stating would push filament past the head switch - but
-        it can overshoot far enough to need a wind-back, so say when it is used.
+        measurement and is used whenever it can be trusted; nothing else reports
+        the distance of a move in progress. Elapsed time is only a ceiling: the
+        unit feeds at about the commanded speed (24.7mm/s measured against 25)
+        and `elapsed` runs until the slot was confirmed idle, so `elapsed *
+        speed` is the most it can have fed. Over-stating is the safer way to be
+        wrong - it leaves the staging short for the stepped approach to finish,
+        while under-stating would push filament past the head switch - but it can
+        overshoot far enough to need a wind-back, so say when it is used.
 
         :param before: the counter before the feed, None when unavailable.
             **Logged, never credited from** - see the note on `counted` below
-        :param after: the counter read once the slot had come to rest, so the
-            measurement is not taken while it is still turning; None to read it
-            here (the no-brake path, where the feed ran itself out)
+        :param elapsed: seconds from sending the feed to the slot being idle
+        :param after: the counter read once the slot had come to rest, None when
+            it did not answer or is not this feed's
         :return float: mm fed, never more than the budget
         """
-        if after is None:
-            after = self._feed_length(unit, slot)
         counted: Optional[float] = None
         if after is not None and 0.0 <= after <= budget:
             # `after` alone, never `after - before`. The counter is per-move and
@@ -2397,8 +2856,8 @@ class AFC_ACE2_uid:
             counted = after
         timed = min(elapsed * speed, budget)
         if counted is None:
-            self._log("warning", f"{lane.name}: {unit.name} did not report a fed length, "
-                      f"so the staging credit falls back to {timed:.0f}mm from "
+            self._log("warning", f"{lane.name}: {unit.name} did not report a fed length that can "
+                      f"be trusted, so the staging credit falls back to {timed:.0f}mm from "
                       f"{elapsed:.1f}s at the commanded {speed:.0f}mm/s, which over-states it")
             return timed
         if counted < COUNTER_FLOOR_FRACTION * timed:
@@ -2413,7 +2872,7 @@ class AFC_ACE2_uid:
             return timed
         self._log("debug", f"{lane.name}: scan fed {counted:.0f}mm by the slot counter "
                   f"(before={before}, after={after}); {timed:.0f}mm by elapsed time")
-        return min(counted, budget)
+        return counted
 
     # Insert
     def _handle_post_insert(self, lane: Any) -> None:
@@ -2435,13 +2894,27 @@ class AFC_ACE2_uid:
         unit, slot = self._lane_slot(lane)
         if unit is None:
             return
+        if lane.name in getattr(unit, "_staging", ()):
+            # AFC started this insert twice and turned the second one away; it
+            # got here first. The insert that is feeding ends with its own
+            # event, and needs the notes below.
+            self._log("debug", f"{lane.name}: a second insert ended while the lane is still "
+                      "staging; nothing to do for it")
+            return
         staged = self._staged.pop(lane.name, None)
-        if self._bare.pop(lane.name, None) is not None and not self._looks_bare(lane):
+        if staged is not None:
+            # Only for the insert that was scanned: any other starts with a new
+            # spool, and must not be given the last one's
+            self._restore_tagged(lane)
+        bare = self._bare.pop(lane.name, None)
+        if (bare is not None and not self._looks_bare(lane)
+                and bare == getattr(lane, "_spool_request_generation", 0)):
             # The scan wrote the placeholder at sweep end and disarmed both
             # routes that could undo it. If the lane is wearing a spool again
             # anyway, one of them got through - a Spoolman reply that beat the
             # cancel, or an AFC that registers its watch somewhere new - so say
-            # it once more, now, while this is still the last word.
+            # it once more, now, while this is still the last word. A spool the
+            # user has set since changes the generation, and stays.
             self._log("debug", f"{lane.name}: the unknown-spool placeholder was overwritten "
                       f"during the insert; writing it again")
             self._clear_bare_lane(lane, unit, slot)
@@ -2449,38 +2922,58 @@ class AFC_ACE2_uid:
             return
         if staged is not None:
             return
-        self.reactor.register_callback(lambda et, ln=lane: self._insert_read(ln))
+        mark = self._spool_mark(lane)
+        self.reactor.register_callback(lambda et, ln=lane: self._insert_read(ln, mark))
 
-    def _insert_read(self, lane: Any) -> None:
-        unit, _slot = self._lane_slot(lane)
+    def _insert_read(self, lane: Any, mark: Tuple[int, Tuple[Any, ...]]) -> None:
+        """
+        The at-rest read of an insert nothing was fed for.
+
+        :param mark: `_spool_mark` from the insert. This can wait a minute and a
+            half for the unit, long enough for the user to set the spool by hand
+        """
+        unit, slot = self._lane_slot(lane)
+        if unit is None or slot is None:
+            return
+        # Asked before the read: one failed read marks the connection as having
+        # no register commands, and this insert would then keep its old data
+        no_commands = self._no_register_commands(unit)
+        why = ""
         try:
             deadline = self.reactor.monotonic() + self.insert_idle_timeout
             self.reactor.pause(self.reactor.monotonic() + 1.0)
             while not self._unit_idle(unit):
                 if self.reactor.monotonic() >= deadline:
-                    self._log("info", f"{lane.name}: {unit.name} stayed busy, tag UID not read")
-                    return
+                    why = f"{unit.name} stayed busy"
+                    break
                 self.reactor.pause(self.reactor.monotonic() + 0.5)
             if not getattr(lane, "prep_state", False):
                 return
-            # read_and_apply stamps _last only when a UID actually came back
-            stamp = self._last.get(lane.name, {}).get("time")
-            msg = self.read_and_apply(lane, self.insert_read_seconds, True, "callback")
-            no_uid = self._last.get(lane.name, {}).get("time") == stamp
-            if no_uid and getattr(unit, "skip_factory_autostage", False):
-                # Nothing has turned the spool, so a parked tag answering is
-                # luck. Say what the miss costs rather than dressing it up as a
-                # failure worth retrying.
-                msg += ("; the spool was not moved, so its tag was not in the reader's field. "
-                        "With the firmware identify off the lane has no filament identity "
-                        "until it is re-inserted outside a print or set by hand")
-            self._log("info", msg)
+            if not why:
+                msg, read = self._read_and_apply(lane, self.insert_read_seconds, True, "callback")
+                if read:
+                    if lane.spool_id:
+                        self._tagged[lane.name] = self._spool_mark(lane)
+                    self._log("info", msg)
+                    return
+                why = msg.replace(f"{lane.name}: ", "", 1)
+                if getattr(unit, "skip_factory_autostage", False) and not no_commands:
+                    # Nothing has turned the spool, so a parked tag answering is
+                    # luck. Say what the miss costs rather than dressing it up as
+                    # a failure worth retrying.
+                    why += (" (the spool was not moved, so its tag may not be in the reader's "
+                            "field; there is no filament identity until it is re-inserted "
+                            "outside a print or set by hand)")
         except Exception as e:
             # Same split as `_handle_stage_probe`: the console gets the cause,
             # AFC.log gets the stack.
-            self._log("error", f"{lane.name}: tag UID read failed ({e})")
+            why = f"the read failed ({e})"
             self._log("debug", f"{lane.name}: post-insert read traceback\n"
                       f"{traceback.format_exc()}")
+        if no_commands:
+            self._log("info", f"{lane.name}: tag UID not read, {why}")
+            return
+        self._leave_unknown(lane, unit, slot, mark, Unread(why))
 
     # G-code
     def cmd_ACE_READ_UID(self, gcmd: Any) -> None:

@@ -107,6 +107,30 @@ Then insert a spool whose tag you have linked. The console should say one line:
 lane1: tag 53F3DF82520001 = spool 107
 ```
 
+## When the tag is not read
+
+The lane becomes an **unknown spool**: black, 1000 g, no material, no spool id. It still loads. The
+previous spool's data is never kept because a read failed. This goes for an insert during a print too,
+where the spool is not turned and the read usually misses. Set the spool by hand, or re-insert it
+outside a print.
+
+A tag that *was* read but is not linked in Spoolman leaves the lane without a colour or spool id. Link
+the tag and re-insert.
+
+With this module in the config and `skip_factory_autostage: True`, AFC no longer takes filament data from
+the ACE itself: the ACE keeps the last tag it recognised, which can be an earlier spool's. After a restart
+each lane shows what AFC saved for it. `AFC_ACE_RFID_RESCAN` does not work on such a unit; use
+`ACE_READ_UID`. A unit on stock ACE firmware keeps the ACE's own tag read.
+
+The console says which it was, in one line:
+
+- `no tag found in 700mm of scanning` — the spool made a full turn past a working reader and nothing
+  answered.
+- `the tag could not be read, <reason>` — anything else. The spool may well have a tag.
+
+The lane is left as it is when `remember_spool` is on, when you set its spool by hand while the read
+was running, and when the ACE does not have the patched firmware.
+
 ## Options
 
 ```ini
@@ -114,6 +138,7 @@ lane1: tag 53F3DF82520001 = spool 107
 #stage_read: True              # read across the insert's staging feed - the read that matters
 #stage_parked_seconds: 0.5     # poll before any motion, in case the tag is already on the antenna
 #stage_speed: 25               # mm/s for the scan feed
+#stage_scan_dist: 700          # mm the scan may feed; under 630 is less than one turn of a full spool
 #stage_poll_interval: 0.1      # how often the reader is polled while the scan feeds
 #read_on_insert: True          # also try a read after a mid-print insert, at rest
 #insert_read_seconds: 4        # keep polling this long after the ACE goes idle
@@ -159,16 +184,24 @@ as well — that line is in the log either way.
 | What you see | What it means |
 |---|---|
 | Nothing at all, no messages | The firmware is not the patched one, or the module is not loaded. Check for `AFCACE2PRO` in the device info, and that `[AFC_ACE2_uid]` is in a config the printer actually reads. |
-| `no tag answered across 740mm of staging` | The spool turned a full sweep with the reader polling and nothing of ours replied. Usually a spool with no tag, or a tag that is dead or not where the reader can see it. The lane is cleared to "identity unknown" rather than left showing the previous spool. |
+| `no tag found in 700mm of scanning` | The spool made a full turn with the reader polling and nothing of ours replied. Usually a spool with no tag, or a tag that is dead or not where the reader can see it. |
+| `the tag could not be read, …` | The read did not get far enough to say whether there is a tag. The rows below name the reasons. The lane is an unknown spool: re-insert, or set the spool by hand. |
 | `tag <uid> is not linked to a spool in Spoolman` | The read worked. Link that UID to a spool in Spoolman. |
 | `tag <uid>, Spoolman has no tag API` | Spoolman is older than 0.27. |
 | `tag <uid>, Spoolman not reachable` | Moonraker could not reach Spoolman. The lane is left alone. |
 | `tag <uid> is linked to filament <n> in Spoolman` | The tag is linked to a *filament*, not a spool. This module only sets spools. |
 | `tag <uid> = spool <n>, but <lane> has it loaded` | Two lanes would end up with the same spool. Nothing is changed; fix it in Spoolman or eject the other lane. |
-| `two tags answered at once` | Both spools on a shared reader replied together and neither can be told apart. Nothing is changed, deliberately — a wrong spool is worse than no spool. |
-| `tag not read during staging, the reader is busy` | Two inserts overlapped. Re-insert. |
-| `tag not read - the reader stopped answering …` | The ACE dropped register commands until the module gave the reader up (8 tries per scan), before the spool had turned far enough to say it has no tag — or before the slot counter could confirm how far it had. The lane keeps its data. Re-insert. If the reader is lost *past* a revolution, you see the normal `no tag answered` line instead. |
-| `tag read during staging failed (…)` | Something else went wrong in the read. The insert carries on and nothing is damaged; `AFC.log` has the details. Re-insert. |
+| `… two tags answered at once` | Both spools on a shared reader replied together and neither can be told apart. |
+| `… only lane2's tag answered` | The only tag seen belongs to the spool in the other bay of the pair. |
+| `… the reader is busy with another read` | Two inserts overlapped. |
+| `… the reader stopped answering …` | The ACE dropped register commands until the module gave the reader up (8 tries per scan) before the spool had made a full turn. |
+| `… the scan feed never started` | The ACE took the feed command, or lost it, and nothing moved. AFC then feeds the whole distance itself. |
+| `… the scan feed was refused` | The ACE answered the feed command with an error. AFC then feeds the whole distance itself. |
+| `… did not become ready` / `… stayed busy` | The ACE was busy the whole time the read could wait. |
+| `… the filament reached the head switch first` | The lane was staged again with filament already in the tube. The scan stopped at the switch. |
+| `… the ACE did not confirm how far the spool turned` | The slot's distance counter did not answer, or was not this feed's. |
+| `… the spool was not moved` | An insert during a print. |
+| `… the read failed (…)` | Something else went wrong. The insert carries on; `AFC.log` has the details. |
 | Reads only when you turn it by hand, never on insert | `skip_factory_autostage` is probably still `False`, so the staging feed is too short to turn the spool past the reader. |
 
 Each reader serves two bays — lanes 1+2 share one, lanes 3+4 share the other. A tag answering is not
@@ -179,15 +212,20 @@ reads again. See the limitations below.
 
 **The top of `klippy/extras/AFC_ACE2_uid.py` carries the full, current list** — what is broken, what
 has never been tested on hardware, and what works but not for the reason it was built. Read it before
-trusting a read. The three worth knowing here:
+trusting a read. The ones worth knowing here:
 
 - **A tag that answers before the spool moves cannot be attributed to a bay, and is applied anyway.**
   On a shared reader this has set two lanes to each other's spools. The guards against it all depend
   on having read the neighbour's tag before, so a first insert on a fresh pair is unguarded. Not
   fixed.
-- **An insert sometimes feeds its whole allowance without reaching the head switch.** Intermittent,
-  not understood.
+- **A spool swapped while the printer is off is not noticed.** The lane shows the previous one until the
+  spool is inserted again.
+- **Do not move or eject a lane while it is being staged.** The module cannot account for a move that is
+  not its own. Not fixed.
 - **Two tags at equal strength are never resolved,** only detected.
+- **A spool picked before the insert** (`SET_NEXT_SPOOL_ID`) is replaced by the unknown spool when the
+  tag is not read.
+- **How it handles a feed that fails has only been tested against a simulated ACE,** not on a printer.
 
 Reads during a print are allowed, for refills. The identify stays off either way, since
 `skip_factory_autostage` turned it off permanently.

@@ -1,6 +1,8 @@
 """AFC_ACE2_uid: an ACE 2 spool's tag UID, read over the MFRC522 register
 commands, sets the lane's Spoolman spool."""
 
+import ast
+import contextlib
 import importlib.util
 import inspect
 import json
@@ -9,6 +11,7 @@ import pathlib
 import re
 import struct
 import tempfile
+import traceback
 import types
 import unittest
 
@@ -388,10 +391,19 @@ class Conn:
             return
         self.settle(slot)
 
-    def settle(self, slot, complete=False):
-        """Bank what the move did; `complete` runs it out to its full length."""
+    def wait_out(self, slot):
+        """Let the slot's move run to its end, which takes as long as it takes."""
         if slot in self._moving:
-            did = self._moving[slot][0] if complete else self._moved(slot)
+            length, speed, start = self._moving[slot]
+            left = start + length / (speed * self.rate) - self.clock()
+            if left > 0. and self.advance is not None:
+                self.advance(left)
+        self.settle(slot)
+
+    def settle(self, slot):
+        """Bank what the move did."""
+        if slot in self._moving:
+            did = self._moved(slot)
             self._done[slot] += did
             # The counter holds the finished move's distance until the next move
             # overwrites it, which is what makes `before` leftover junk.
@@ -405,6 +417,8 @@ class Conn:
         if method == 'get_feed_info':
             return {'feed_info': [{'steps': 0, 'length': self.counter(i),
                                    'decoder': self._decoder(i)} for i in range(4)]}
+        if method == 'feed_filament':
+            return self.feed_filament(params['index'], params['length'], params['speed'])
         if method == 'stop_feed_filament':
             slot = params['index']
             self.stop_calls.append(('sync', slot))
@@ -429,6 +443,13 @@ class Conn:
         self._reg_op(method, (arg >> 8) & 0xFF)
         return {}
 
+    def get_status(self, timeout=3.0):
+        moving = [i for i, (length, _speed, _start) in self._moving.items()
+                  if self._moved(i) < length]
+        return {'status': 'busy' if moving else 'ready',
+                'slots': [{'status': 'ready', 'slot_status': 'feeding' if i in moving else 'ready'}
+                          for i in range(4)]}
+
     def _reg_op(self, method, reg):
         """Count a register access and lose its reply if the test asked for it.
         The chip acted first, deliberately: a lost reply says nothing about
@@ -449,15 +470,42 @@ class Conn:
 
 
 class Reactor:
+    """A reactor whose timers run while something else waits, as Klipper's do."""
+    NEVER = 9999999999999999.
+
     def __init__(self):
         self.now = 0.
         self.callbacks = []
+        self.timers = []
 
     def monotonic(self):
         return self.now
 
+    def register_timer(self, callback, waketime=NEVER):
+        timer = [waketime, callback]
+        self.timers.append(timer)
+        return timer
+
+    def update_timer(self, timer, waketime):
+        timer[0] = waketime
+
+    def unregister_timer(self, timer):
+        if timer in self.timers:
+            self.timers.remove(timer)
+
     def pause(self, until):
+        while True:
+            due = min((t for t in self.timers if t[0] <= until), key=lambda t: t[0],
+                      default=None)
+            if due is None:
+                break
+            self.now = max(self.now, due[0])
+            due[0] = self.NEVER         # not again while its own callback waits
+            wake = due[1](self.now)
+            if due[0] == self.NEVER:
+                due[0] = wake
         self.now = max(self.now, until)
+        return self.now
 
     def register_callback(self, fn):
         self.callbacks.append(fn)
@@ -499,11 +547,17 @@ class afcACE2:
 
     def _wait_for_feed_complete(self, slot, length, speed, lane=None, poll_interval=0.5):
         self.waited_feeds.append((slot, length, speed))
-        self._ace.settle(slot, complete=True)
+        self._ace.wait_out(slot)
         return True
 
     def _slot_reports_empty(self, slot, confirm=3, pause=0.15):
         return slot in self.empty_slots
+
+    def _slot_is_moving(self, hw_status, slot):
+        return hw_status['status'] == 'busy'
+
+    def _head_switch_now(self, lane):
+        return False
 
 
 class Hub:
@@ -1162,20 +1216,23 @@ class StageReadTests(unittest.TestCase):
         self.assertTrue(any(lvl == 'error' and 'refusing a 2340mm feed' in msg
                             for lvl, msg in afc.logger.lines), afc.logger.lines)
 
-    def test_a_scan_too_short_to_turn_the_spool_once_cannot_call_a_lane_bare(self):
-        """`swept` is the claim that a tag of ours would have faced the antenna.
-        Under one revolution the tag can simply have stayed on the far side the
-        whole way, so the lane is left as it was and the log says why - the read
-        attempt is still worth making, the verdict is not."""
+    def test_a_scan_too_short_to_turn_the_spool_once_does_not_claim_no_tag(self):
+        """Under one revolution the tag can simply have stayed on the far side
+        the whole way. The lane gets the unknown spool all the same, since what
+        it held belongs to the spool before, but the message must not say that
+        this one has no tag."""
         m, unit, afc, conn, chips = build(stage=True, stage_scan_dist=300.0)
         lane = afc.lanes['lane1']
         lane.spool_id = 11
         ctx = self.probe(m, afc, unit)
         self.assertEqual(conn.feeds, [(0, 300.0, 25.0)])
         self.assertEqual(ctx['fed'], 300.0)
-        self.assertEqual(lane.spool_id, 11)                # not cleared
-        self.assertTrue(any('under one spool revolution' in msg
+        self.assertIsNone(lane.spool_id)
+        self.assertEqual(lane.color, mod.BARE_COLOR)
+        self.assertTrue(any('could not be read' in msg and 'under one spool revolution' in msg
                             for _l, msg in afc.logger.lines), afc.logger.lines)
+        self.assertFalse(any('no tag' in msg for _l, msg in afc.logger.lines),
+                         afc.logger.lines)
 
     def test_a_parked_tag_costs_no_motion_at_all(self):
         m, unit, afc, conn, chips = build([Tag(NTAG)], spools={NTAG: 7}, stage=True)
@@ -1205,8 +1262,9 @@ class StageReadTests(unittest.TestCase):
         self.assertEqual(ctx['fed'], SCAN_MM)
         self.assertTrue(ctx['done'])
         self.assertIsNone(afc.lanes['lane1'].spool_id)
-        self.assertEqual(unit.waited_feeds, [(0, SCAN_MM, 25.0)])
-        self.assertTrue(any('no tag answered' in msg and 'lane left bare' in msg
+        # It had stopped by itself, so AFC's own wait has nothing to watch
+        self.assertEqual(unit.waited_feeds, [])
+        self.assertTrue(any('no tag found' in msg and 'unknown spool' in msg
                             for _lvl, msg in afc.logger.lines), afc.logger.lines)
 
     def test_a_tag_spoolman_does_not_know_leaves_a_bare_lane_and_says_so(self):
@@ -1537,16 +1595,14 @@ class StageReadTests(unittest.TestCase):
 
     def test_the_poll_ends_when_the_slot_stops_feeding(self):
         """
-        The watch reads the slot's fed counter every stage_progress_interval and
-        needs three stalled readings, so it ends the poll a few seconds after
-        the feed itself does.
+        The unit's own status says so, within a second or two of the feed's end.
         """
         m, unit, afc, conn, chips = build(stage=True)
         ctx = self.probe(m, afc, unit)
         self.assertEqual(ctx['fed'], SCAN_MM)
-        # 750mm at 25mm/s runs 30s, and three stalled 2s checks follow it
-        self.assertGreater(m.reactor.now, 29.0)
-        self.assertLess(m.reactor.now, 40.0)
+        # 700mm at 25mm/s runs 28s
+        self.assertGreater(m.reactor.now, 28.0)
+        self.assertLess(m.reactor.now, 32.0)
 
     def test_a_scan_that_cannot_be_closed_off_credits_the_whole_budget(self):
         m, unit, afc, conn, chips = build(stage=True)
@@ -1795,6 +1851,7 @@ class StagingCreditTests(unittest.TestCase):
         whatever stopped the slot."""
         m, unit, afc, conn, chips = build(stage=True)
         unit._wait_for_feed_complete = lambda *a, **kw: False
+        conn.get_status = lambda timeout=3.0: {'status': 'busy', 'slots': []}
         ctx = self.probe(m, afc, unit)
         self.assertEqual(ctx['fed'], SCAN_MM)
         self.assertTrue(any('did NOT confirm' in msg for _l, msg in afc.logger.lines),
@@ -1898,6 +1955,11 @@ class BareLaneClearTests(unittest.TestCase):
         self.assertEqual(lane.lane_data_cleared, 0)
         self.assertIs(lane._afc_tag_watch, self.watch)
 
+    def assertUnknown(self, lane):
+        for field, value in BARE_LANE.items():
+            self.assertEqual(getattr(lane, field), value, field)
+        self.assertIsNone(lane._afc_tag_watch)
+
     def bare(self, lane='lane1', **kw):
         """An insert whose scan will find no tag, on a lane that still holds a
         previous spool's whole record."""
@@ -1952,9 +2014,8 @@ class BareLaneClearTests(unittest.TestCase):
     def test_the_console_line_says_the_data_was_cleared(self):
         m, unit, afc, conn, chips = self.bare()
         self.insert(m, afc, unit)
-        self.assertTrue(any('no tag answered' in msg
-                            and 'lane left bare and its filament data cleared'
-                                ' to an unknown spool' in msg
+        self.assertTrue(any('no tag found in 700mm' in msg
+                            and 'lane set to an unknown spool' in msg
                             for lvl, msg in afc.logger.lines if lvl == 'info'),
                         afc.logger.lines)
 
@@ -1987,8 +2048,8 @@ class BareLaneClearTests(unittest.TestCase):
             self.assertEqual(getattr(lane, field), value, field)
 
     def test_the_console_line_is_not_printed_before_the_clear_it_announces(self):
-        """`lane left bare and its filament data cleared` has to be true when it
-        prints. It was not: the line went out at sweep end and the clear ran at
+        """`lane set to an unknown spool` has to be true when it prints. It
+        was not: the line went out at sweep end and the clear ran at
         post_insert (PLAN §32)."""
         m, unit, afc, conn, chips = self.bare()
         lane = afc.lanes['lane1']
@@ -1996,7 +2057,7 @@ class BareLaneClearTests(unittest.TestCase):
         real = afc.logger.info
 
         def record(msg, *a, **kw):
-            if 'lane left bare' in msg:
+            if 'lane set to an unknown spool' in msg:
                 seen['color'] = lane.color
                 seen['spool_id'] = lane.spool_id
             return real(msg, *a, **kw)
@@ -2097,8 +2158,8 @@ class BareLaneClearTests(unittest.TestCase):
         self.assertEqual(lane.spool_vendor, '')
         self.assertIsNone(lane._afc_tag_watch)
         self.assertTrue(any("only lane2's tag answered" in msg
-                            and 'lane left bare and its filament data cleared'
-                                ' to an unknown spool' in msg
+                            and 'no tag found' in msg
+                            and 'lane set to an unknown spool' in msg
                             for lvl, msg in afc.logger.lines if lvl == 'info'),
                         afc.logger.lines)
 
@@ -2125,17 +2186,17 @@ class BareLaneClearTests(unittest.TestCase):
         # On record now, so the next insert's exclusion halts it from attempt 1
         self.assertEqual(m._slot_uid[(unit.name, 1)], NTAG)
         self.assertTrue(any("only lane2's tag answered" in msg
-                            and 'lane left bare and its filament data cleared'
-                                ' to an unknown spool' in msg
+                            and 'no tag found' in msg
+                            and 'lane set to an unknown spool' in msg
                             for lvl, msg in afc.logger.lines if lvl == 'info'),
                         afc.logger.lines)
 
-    def test_two_tags_answering_at_once_clears_nothing(self):
+    def test_two_tags_answering_at_once_leave_an_unknown_spool(self):
         m, unit, afc, conn, chips = self.bare(tags_r0=[Tag(NTAG), Tag('04112233445566')])
         chips[0].capture = False
         self.insert(m, afc, unit)
-        self.assertStale(afc.lanes['lane1'])
-        self.assertTrue(any('two tags answered at once' in msg
+        self.assertUnknown(afc.lanes['lane1'])
+        self.assertTrue(any('could not be read, two tags answered at once' in msg
                             for _lvl, msg in afc.logger.lines), afc.logger.lines)
 
     def lose_reader_from(self, conn, mm):
@@ -2159,26 +2220,26 @@ class BareLaneClearTests(unittest.TestCase):
         # Braked where the reader went, mid-feed, and credited by the counter
         self.assertGreaterEqual(ctx['fed'], mod.SPOOL_REVOLUTION_MM)
         self.assertLess(ctx['fed'], conn.feeds[0][1])
-        self.assertTrue(any(lvl == 'debug' and 'counts as a full sweep' in msg
+        self.assertTrue(any(lvl == 'debug' and 'the reader stopped answering' in msg
                             for lvl, msg in afc.logger.lines), afc.logger.lines)
-        self.assertTrue(any(lvl == 'info' and 'no tag answered' in msg
+        self.assertTrue(any(lvl == 'info' and 'no tag found' in msg
                             for lvl, msg in afc.logger.lines), afc.logger.lines)
         self.assertEqual([msg for lvl, msg in afc.logger.lines
                           if lvl in ('warning', 'error')], [], afc.logger.lines)
 
-    def test_a_reader_lost_before_one_revolution_clears_nothing(self):
+    def test_a_reader_lost_before_one_revolution_leaves_an_unknown_spool(self):
         m, unit, afc, conn, chips = self.bare()
         self.lose_reader_from(conn, 200.0)
         ctx = self.insert(m, afc, unit)
-        self.assertStale(afc.lanes['lane1'])
+        self.assertUnknown(afc.lanes['lane1'])
         self.assertLess(ctx['fed'], mod.SPOOL_REVOLUTION_MM)
         self.assertTrue(ctx['done'])
-        self.assertTrue(any(lvl == 'warning' and 'stopped answering' in msg
-                            and 'keeps its filament data' in msg
+        self.assertTrue(any(lvl == 'warning' and 'could not be read' in msg
+                            and 'stopped answering' in msg
                             for lvl, msg in afc.logger.lines), afc.logger.lines)
         self.assertEqual([msg for lvl, msg in afc.logger.lines if lvl == 'error'], [])
 
-    def test_a_reader_lost_past_a_revolution_on_a_silent_counter_clears_nothing(self):
+    def test_a_reader_lost_past_a_revolution_on_a_silent_counter_does_not_claim_no_tag(self):
         """The credit is biased high for the head switch; a bare verdict needs
         the opposite bias. With no counter reading at the moment the reader was
         lost, nothing says how far the spool turned under a polling reader."""
@@ -2188,12 +2249,13 @@ class BareLaneClearTests(unittest.TestCase):
         m._feed_length = lambda unit, slot: (None if conn.counter(0) >= 640.0
                                              else real(unit, slot))
         ctx = self.insert(m, afc, unit)
-        self.assertStale(afc.lanes['lane1'])
+        self.assertUnknown(afc.lanes['lane1'])
         self.assertTrue(ctx['done'])
-        self.assertTrue(any(lvl == 'warning' and 'could not confirm' in msg
+        self.assertTrue(any(lvl == 'warning' and 'could not be read' in msg
+                            and 'could not confirm' in msg
                             for lvl, msg in afc.logger.lines), afc.logger.lines)
 
-    def test_a_reader_lost_early_on_a_stale_counter_clears_nothing(self):
+    def test_a_reader_lost_early_on_a_stale_counter_does_not_claim_no_tag(self):
         """The counter holds the previous move's distance until this move
         overwrites it. A reading over what the commanded speed could have fed
         in the time is that, not a sweep."""
@@ -2203,8 +2265,9 @@ class BareLaneClearTests(unittest.TestCase):
         m._feed_length = lambda unit, slot: (650.0 if conn.counter(0) >= 100.0
                                              else real(unit, slot))
         self.insert(m, afc, unit)
-        self.assertStale(afc.lanes['lane1'])
-        self.assertTrue(any(lvl == 'warning' and 'could not confirm' in msg
+        self.assertUnknown(afc.lanes['lane1'])
+        self.assertTrue(any(lvl == 'warning' and 'could not be read' in msg
+                            and 'could not confirm' in msg
                             for lvl, msg in afc.logger.lines), afc.logger.lines)
 
     def test_a_reader_lost_past_a_revolution_counts_the_counter_before_the_brake(self):
@@ -2224,11 +2287,13 @@ class BareLaneClearTests(unittest.TestCase):
         self.assertLess(polled, conn.feeds[0][1])
         self.assertEqual(afc.lanes['lane1'].color, BARE_LANE['color'])
 
-    def test_a_scan_that_never_ran_clears_nothing(self):
+    def test_a_scan_that_never_ran_leaves_an_unknown_spool(self):
         m, unit, afc, conn, chips = self.bare()
         m._busy.add((unit.name, 0))
         self.insert(m, afc, unit)
-        self.assertStale(afc.lanes['lane1'])
+        self.assertUnknown(afc.lanes['lane1'])
+        self.assertTrue(any('could not be read, the reader is busy' in msg
+                            for _lvl, msg in afc.logger.lines), afc.logger.lines)
 
     def test_a_spool_pulled_back_out_clears_nothing(self):
         m, unit, afc, conn, chips = self.bare()
@@ -2236,15 +2301,15 @@ class BareLaneClearTests(unittest.TestCase):
         self.insert(m, afc, unit)
         self.assertStale(afc.lanes['lane1'])
 
-    def test_a_parked_read_that_saw_nothing_clears_nothing(self):
-        """A mid-print insert: no staging feed ever happens, so the spool was
-        never turned and silence means nothing (PLAN §1, §21.9)."""
+    def test_a_parked_read_that_saw_nothing_leaves_an_unknown_spool(self):
+        """A mid-print insert: no staging feed ever happens, so the read usually
+        misses. The user has to correct the lane, so it must not look right."""
         m, unit, afc, conn, chips = self.bare()
         lane = afc.lanes['lane1']
         lane._afc_tag_watch = self.watch
         m._handle_post_insert(lane)
         m.reactor.callbacks[0](0.)
-        self.assertStale(lane)
+        self.assertUnknown(lane)
 
     def test_remember_spool_keeps_the_lanes_data(self):
         """The user has asked AFC to keep this lane's spool across inserts, so
@@ -2256,7 +2321,7 @@ class BareLaneClearTests(unittest.TestCase):
         self.insert(m, afc, unit)
         self.assertStale(lane)
         self.assertEqual(afc.spool.cleared, [])
-        self.assertTrue(any('lane left bare' in msg and 'cleared' not in msg
+        self.assertTrue(any('no tag found' in msg and 'keeps its spool' in msg
                             for lvl, msg in afc.logger.lines if lvl == 'info'),
                         afc.logger.lines)
 
@@ -2272,17 +2337,16 @@ class BareLaneClearTests(unittest.TestCase):
         self.assertEqual(unit._slot_inventory[0]['uid'], NTAG)
 
     def test_one_inserts_verdict_cannot_clear_the_next_insert(self):
-        """The verdict is per-insert. A spool swapped in after a bare one keeps
-        its record even though the scan that would confirm it never runs - the
-        post_insert re-check must answer to this insert's scan, not the last
-        one's."""
-        m, unit, afc, conn, chips = self.bare()
+        """The verdict is per-insert. The next spool's tag reads, so it keeps its
+        record: the post_insert re-check must answer to this insert's scan, not
+        the last one's."""
+        m, unit, afc, conn, chips = self.bare(spools={NTAG: 7})
         lane = afc.lanes['lane1']
         self.probe(m, afc, unit)                                   # bare, cleared, no post_insert
         stale(lane)                                                # a new spool, with a record
-        m._busy.add((unit.name, 0))                                # this one never scans
+        chips[0].tags.append(Tag(NTAG))
         self.insert(m, afc, unit)
-        for field, value in STALE_LANE.items():
+        for field, value in dict(STALE_LANE, spool_id=7).items():
             self.assertEqual(getattr(lane, field), value, field)
         self.assertEqual(afc.spool.cleared, [('lane1', True)])      # once, for the first insert
 
@@ -2420,6 +2484,15 @@ class ReentrantStagingTests(unittest.TestCase):
         line = next(msg for _lvl, msg in afc.logger.lines if 'scan feed [' in msg)
         self.assertNotIn('0 read attempts in 0.00s', line)
         self.assertGreater(m._stat_attempts, 0)
+
+    def test_a_turned_away_scan_does_not_cost_the_running_one_its_spool(self):
+        """Turned away means not read, so it sets the lane to an unknown spool.
+        The scan it ran into then reads the tag, and that is the last word."""
+        m, unit, afc, conn, chips = build(spools={NTAG: 7}, stage=True,
+                                          pending=(8.0, Tag(NTAG)))
+        self.reenter_during_brake(m, afc, unit)
+        m._handle_post_insert(afc.lanes['lane1'])
+        self.assertEqual(afc.lanes['lane1'].spool_id, 7)
 
     def test_the_turned_away_scan_commands_no_feed_of_its_own(self):
         m, unit, afc, conn, chips = build(spools={NTAG: 7}, stage=True,
@@ -2857,11 +2930,10 @@ class ConsoleNoiseTests(unittest.TestCase):
     def test_a_bare_lane_still_says_what_happened_and_how_far_it_looked(self):
         m, unit, afc, conn, chips = build(stage=True)
         self.probe(m, afc, unit)
-        bare = [msg for msg in self.at(afc, 'info') if 'lane left bare' in msg]
+        bare = [msg for level in ('info', 'warning', 'error') for msg in self.at(afc, level)]
         self.assertEqual(len(bare), 1, afc.logger.lines)
-        self.assertIn('no tag answered across', bare[0])
-        self.assertIn(f'{SCAN_MM:.0f}mm of staging', bare[0])
-        self.assertIn(f'scanned {SCAN_MM:.0f}mm of {STAGING_MM:.0f}mm', bare[0])
+        self.assertIn(f'no tag found in {SCAN_MM:.0f}mm of scanning', bare[0])
+        self.assertIn('lane set to an unknown spool', bare[0])
         # The stat block moved off it, but not out of the log
         self.assertNotIn('read attempts', bare[0])
         self.assertTrue(any('scan feed [' in msg for msg in self.at(afc, 'debug')),
@@ -3064,6 +3136,1477 @@ class RememberedUidTests(unittest.TestCase):
         # would write `None.ace2_uid` into whatever the working directory is
         self.assertIsNone(m._state_path())
         self.assertEqual(os.listdir(self.dir.name), [])
+
+
+# ---------------------------------------------------------------------------
+# Where the filament really is
+#
+# The tests above ask what the module *says*. These ask where the filament
+# *is*: the fake ACE below moves a tip, can go wrong in every way a device
+# command can (did not happen, happened and reported wrong, happened late or
+# partly, happened next to something else), and AFC's own staging code, loaded
+# out of AFC_ACE.py, feeds the remainder on top of the module's credit.
+# ---------------------------------------------------------------------------
+
+_ACE_PATH = _PATH.with_name('AFC_ACE.py')
+_ACE2_PATH = _PATH.with_name('AFC_ACE2.py')
+
+#: lane1 on the printer: 330 + 60 + 515 - 50 is staged, 300 of creep may follow,
+#: and the head switch sits 935mm from the point the ACE's gears grip at.
+LANE1_BOWDEN = 515.0
+LANE1_STAGING = 855.0
+SWITCH_MM = 935.0
+#: Staging plus the whole creep: as far as a lane whose switch is dead may go.
+TRAVEL_CAP_MM = 1155.0
+#: Rounding only. A credit may not be short by more than this.
+CREDIT_SLACK_MM = 1.0
+#: How far past the switch a feed that is stopped *by* the switch may coast.
+SWITCH_COAST_MM = 20.0
+
+#: The record the printer's firmware serves for a slot whatever spool is in it
+#: (logs-20261221, 03:11:58).
+FIRMWARE_RECORD = {'index': 0, 'version': 101, 'sku': 'AHPLDB-107', 'type': 'PLA', 'brand': '',
+                   'color': [0, 53, 148], 'rfid': 2, 'diameter': 1.75,
+                   'extruder_temp': {'min': 190, 'max': 230},
+                   'hotbed_temp': {'min': 50, 'max': 60}}
+
+
+class AfcUnitBase(afcACE2):
+    """What AFC_ACE's methods expect to inherit or find on the unit."""
+    insert_events = 0
+
+    def on_filament_insert(self, lane, gcmd=None):
+        self.insert_events += 1
+
+    def lane_illuminate_spool(self, lane):
+        pass
+
+    def _get_slot(self, name):
+        return self._slot_map[name]
+
+    def _set_hub_state(self, lane, state):
+        pass
+
+    def _set_toolhead_staged(self, name, reached):
+        self.staged[name] = reached
+
+    def _toolhead_staged(self):
+        return {name for name, reached in self.staged.items() if reached}
+
+
+def _load_staging_ace():
+    """AFC's own staging and insert code on the fake unit, so the remainder,
+    the creep and the wind-back are the real ones. Mirrors
+    test_AFC_ACE_stage_claim.py, which cannot import AFC_ACE.py either."""
+    wanted = {'_claim_staging', '_operation', '_stage_to_toolhead', '_feed_to_hub_probing',
+              '_feed_until_sensor', 'prep_post_load', '_wait_for_ace_ready',
+              '_slot_reports_empty', '_wait_for_feed_complete', '_slot_is_moving',
+              '_record_move_errors', '_slot_in_error', '_note_move_error',
+              '_stop_feed_at_sensor', 'on_filament_insert', '_watch_slot_tag',
+              '_defer_factory_rfid', '_read_slot_tag', '_refresh_slot_inventory',
+              '_store_slot_rfid', '_shared_rfid_ambiguous', '_sync_slot_loaded_state',
+              '_head_switch_now'}
+    constants = {'FEED_SPEED_CEILING', 'SENSOR_POLL_S', 'STOP_CONFIRM_TRIES', 'MODE_DIRECT',
+                 'TAG_NOZZLE_RANGE', 'TAG_BED_RANGE', '_BRAND_SKUS'}
+    functions = {'rgb_array_to_hex', 'tag_brand', '_tag_temp', 'apply_filament_defaults'}
+    tree = ast.parse(_ACE_PATH.read_text(encoding='utf-8'))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'afcACE')
+    ace2 = next(n for n in ast.parse(_ACE2_PATH.read_text(encoding='utf-8')).body
+                if isinstance(n, ast.ClassDef) and n.name == 'afcACE2')
+    settings = {'TAG_WATCH_S', 'TAG_WATCH_INTERVAL_S', 'RESCAN_RECOGNIZE_S',
+                '_uses_firmware_rfid'}
+
+    def assigns(body, names):
+        return [n for n in body if isinstance(n, ast.Assign)
+                and isinstance(n.targets[0], ast.Name) and n.targets[0].id in names]
+    methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
+    # The ACE 2's own answer to which slot shares the reader, not the base's None
+    methods += [n for n in ace2.body
+                if isinstance(n, ast.FunctionDef) and n.name == '_reader_sibling_slot']
+    top = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in functions]
+    const = assigns(tree.body, constants)
+    assert len(methods) == len(wanted) + 1, 'method set changed in AFC_ACE.py'
+    assert len(top) == len(functions), 'tag helpers changed in AFC_ACE.py'
+    assert len(const) == len(constants), 'constants changed in AFC_ACE.py'
+    unit = ast.ClassDef(name='StagingAce', bases=[ast.Name(id='AfcUnitBase', ctx=ast.Load())],
+                        keywords=[], body=assigns(cls.body, settings) + methods,
+                        decorator_list=[], type_params=[])
+    future = ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0)
+    module = ast.Module(body=[future] + const + top + [unit], type_ignores=[])
+    namespace = {'AfcUnitBase': AfcUnitBase, 'contextlib': contextlib, 're': re,
+                 'traceback': traceback}
+    exec(compile(ast.fix_missing_locations(module), str(_ACE_PATH), 'exec'), namespace)
+    return namespace['StagingAce']
+
+
+StagingAce = _load_staging_ace()
+
+
+class WriteFailed(Exception):
+    """AFC_ACE2.send_command's `ACE2 write failed`: it raises after the frame
+    may already have left, so it says nothing about whether the ACE acted."""
+
+
+class Move:
+    def __init__(self, sign, length, speed, start):
+        self.sign, self.length, self.speed, self.start = sign, length, speed, start
+
+    def done(self, now):
+        return min(max(now - self.start, 0.) * self.speed, self.length)
+
+    def running(self, now):
+        return self.start <= now < self.start + self.length / self.speed
+
+
+class MotionConn(Conn):
+    """An ACE that moves filament, and can fail to in each way a command can.
+
+    `position(slot)` is the true tip, in mm past the gears' grip point, and
+    `peak[slot]` the furthest it has been. Nothing the module reads comes from
+    either; a test compares the module's account against them.
+
+    `feed_faults[n]` is what the nth feed command (from 1) does:
+      'dead'          acked, never moves, and the counter keeps the last move's
+      'refused'       code != 0, never moves
+      'lost_command'  never arrives: no motion, no reply
+      'lost_reply'    moves, but the caller waits out its whole timeout
+      'write_failed'  moves, but the write raises
+      ('late', s)     moves s seconds after the ack
+      ('partial', mm) stops by itself after mm
+    `stop_faults` is the same for the next stops, in order: 'refused',
+    'lost_command' or 'lost_reply'. None in either means nothing goes wrong.
+    """
+    #: AFC_ACE.REQUEST_TIMEOUT and the length/speed + 10 of feed_filament
+    REQUEST_TIMEOUT = 5.0
+
+    def __init__(self, chips, reactor):
+        super().__init__(chips)
+        self.reactor = reactor
+        self.clock = reactor.monotonic
+        self.advance = self._wait
+        self.start = [0.] * 4               # tip before the slot's current move
+        self.peak = [0.] * 4
+        self.moves = {}
+        self.unwinds = []
+        self.feed_faults = {}
+        self.stop_faults = []
+        self.stuck_busy = False
+        self.no_counter = False
+        # No status or counter reply arrives before this time
+        self.mute_until = 0.
+        # 1-based get_feed_info replies to lose, counted from the last stop the
+        # unit acted on (nothing is lost before it)
+        self.lose_info_after_stop = set()
+        self._infos = None
+        # (seconds, fn): run fn that long after the first stop the unit acts on
+        self.after_stop = None
+        self.after_idle = None              # the same, from the first feed's own end
+        self._events = []
+        self._at = None
+        self.records = [dict(FIRMWARE_RECORD, index=i, sku='', rfid=0) for i in range(4)]
+
+    def _wait(self, seconds):
+        self.reactor.pause(self.reactor.monotonic() + seconds)
+
+    def _now(self):
+        """The clock, or the moment of the scheduled event being run."""
+        return self.clock() if self._at is None else self._at
+
+    def _sync(self):
+        """Run what was due by now, each at its own time rather than at the
+        end of whatever pause it fell inside."""
+        while self._at is None and self._events and self._events[0][0] <= self.clock():
+            self._at, fn = self._events.pop(0)
+            try:
+                fn()
+            finally:
+                self._at = None
+
+    def _schedule(self, delay, fn, start=None):
+        self._events.append(((self._now() if start is None else start) + delay, fn))
+        self._events.sort(key=lambda e: e[0])
+
+    def position(self, slot=0):
+        self._sync()
+        move = self.moves.get(slot)
+        tip = self.start[slot] + (move.sign * move.done(self._now()) if move else 0.)
+        self.peak[slot] = max(self.peak[slot], tip)
+        return tip
+
+    def place(self, slot, tip):
+        """Start a slot with its tip already that far in."""
+        self.start[slot] = self.peak[slot] = tip
+
+    def busy(self):
+        self._sync()
+        return self.stuck_busy or any(m.running(self._now()) for m in self.moves.values())
+
+    def _begin(self, slot, sign, length, speed, delay=0.):
+        self.start[slot] = self.position(slot)
+        self.moves[slot] = Move(sign, float(length), float(speed), self._now() + delay)
+
+    def move(self, slot, sign, length, speed):
+        """Somebody else's move: an eject's rollback, a second staging's feed.
+        The unit takes it only when idle, like any other."""
+        assert not self.busy(), 'the ACE refuses a move while it is busy'
+        self._begin(slot, sign, length, speed)
+
+    def feed_filament(self, slot, length, speed, timeout=None):
+        self.feeds.append((slot, length, speed))
+        fault = self.feed_faults.get(len(self.feeds))
+        kind, value = fault if isinstance(fault, tuple) else (fault, 0.)
+        if timeout is None:
+            timeout = max(self.REQUEST_TIMEOUT, length / max(speed, 1) + 10)
+        if kind == 'refused' or (self.busy() and kind != 'lost_command'):
+            raise Rejected("ACE2 command 'feed_filament' failed: code=2, msg=error_2")
+        if kind not in ('dead', 'lost_command'):
+            self._begin(slot, 1, value if kind == 'partial' else length, speed,
+                        value if kind == 'late' else 0.)
+            if self.after_idle is not None:
+                delay, fn = self.after_idle
+                self.after_idle = None
+                self._schedule(delay, fn, self._now() + length / speed)
+        if kind in ('lost_reply', 'lost_command'):
+            self._wait(timeout)
+            raise mod.ACETimeoutError(f"ACE2 command 'feed_filament' timed out after {timeout}s")
+        if kind == 'write_failed':
+            raise WriteFailed('ACE2 write failed: device reports readiness to read')
+        return {}
+
+    def unwind_filament(self, slot, length, speed, mode='normal'):
+        if self.busy():
+            raise Rejected("ACE2 command 'unwind_filament' failed: code=2, msg=error_2")
+        self.unwinds.append((slot, length, speed))
+        self._begin(slot, -1, length, speed)
+        return {}
+
+    def _brake(self, slot):
+        """The unit acts on a stop: the move ends `stop_lag` seconds from now."""
+        self._sync()
+        move = self.moves.get(slot)
+        if move is not None and move.running(self._now()):
+            move.length = min(move.length, move.done(self._now() + self.stop_lag))
+        self._infos = 0
+        if self.after_stop is not None:
+            delay, fn = self.after_stop
+            self.after_stop = None
+            self._schedule(delay, fn)
+
+    def stop_feed_filament(self, slot):
+        self.stop_calls.append(('async', slot))
+        self.stopped.append(slot)
+        self._brake(slot)
+
+    def counter(self, slot):
+        """`length`: this move's distance, whichever way it went, held until
+        the next move starts."""
+        self._sync()
+        move = self.moves.get(slot)
+        if move is None or self._now() < move.start:
+            return self._last_move[slot]
+        self._last_move[slot] = move.done(self._now())
+        return self._last_move[slot]
+
+    def _decoder(self, slot):
+        """The encoder: signed, and a little under `length`."""
+        length = self.counter(slot)
+        move = self.moves.get(slot)
+        raw = int(round(length * 0.93)) * (move.sign if move else 1)
+        return raw + (1 << 64) if raw < 0 else raw
+
+    def send_command(self, method, params=None, timeout=1.0):
+        if method == 'feed_filament':
+            return self.feed_filament(params['index'], params['length'], params['speed'],
+                                      timeout)
+        if method == 'get_feed_info':
+            if self.clock() < self.mute_until:
+                self._wait(timeout)
+                raise mod.ACETimeoutError(f"'{method}' timed out after {timeout}s")
+            if self.no_counter:
+                raise Rejected("ACE2 command 'get_feed_info' failed: code=1, msg=unknown")
+            if self._infos is not None:
+                self._infos += 1
+                if self._infos in self.lose_info_after_stop:
+                    self._wait(timeout)
+                    raise mod.ACETimeoutError(f"'{method}' timed out after {timeout}s")
+        fault = None
+        if method == 'stop_feed_filament' and self.stop_faults:
+            fault = self.stop_faults.pop(0)
+        if fault == 'refused':
+            self.stop_calls.append(('sync', params['index']))
+            raise Rejected(f"ACE2 command '{method}' failed: code=1, msg=error_1")
+        if fault is not None:
+            self.stop_calls.append(('sync', params['index']))
+            if fault == 'lost_reply':
+                self._brake(params['index'])
+            self._wait(timeout)
+            raise mod.ACETimeoutError(f"'{method}' timed out after {timeout}s")
+        return super().send_command(method, params, timeout)
+
+    def get_status(self, timeout=3.0):
+        if self.clock() < self.mute_until:
+            self._wait(timeout)
+            raise mod.ACETimeoutError(f"'get_status' timed out after {timeout}s")
+        busy = self.busy()
+        slots = []
+        for i in range(4):
+            move = self.moves.get(i)
+            state = 'ready'
+            if move is not None and move.running(self._now()):
+                state = 'feeding' if move.sign > 0 else 'rollback'
+            slots.append({'status': 'ready', 'slot_status': state,
+                          'rfid': self.records[i].get('rfid')})
+        return {'status': 'busy' if busy else 'ready', 'slots': slots}
+
+    def get_filament_info(self, slot, timeout=3.0):
+        return dict(self.records[slot])
+
+
+class FeedChip(FakeChip):
+    """Tags that come into the field when the filament has gone far enough."""
+
+    def __init__(self, clock):
+        super().__init__(clock=clock)
+        self.arriving = []                  # (is it here yet, tag)
+
+    def _picc(self, frame):
+        for item in [i for i in self.arriving if i[0]()]:
+            self.arriving.remove(item)
+            self.tags.append(item[1])
+        return super()._picc(frame)
+
+
+class HeadLane(Lane):
+    """A lane whose head switch reads the true tip position."""
+
+    def __init__(self, name, unit, slot, bowden):
+        super().__init__(name, unit, bowden=bowden)
+        self.slot = slot
+        self.dead_switch = False
+        self.tool_loaded = False
+        self.loaded_to_hub = False
+        self.load_to_hub = True
+        self.td1_when_loaded = False
+        self.td1_device_id = None
+        lane = self
+
+        class Button:
+            @property
+            def physical_state(self):
+                return lane.get_toolhead_pre_sensor_state()
+        self.extruder_obj = types.SimpleNamespace(debounce_button_start=Button())
+
+    def get_toolhead_pre_sensor_state(self):
+        return not self.dead_switch and self.unit_obj._ace.position(self.slot) >= SWITCH_MM
+
+
+class InsertSpool(Spool):
+    def _set_values(self, lane, on_done=None, *, gcmd=None):
+        """AFC_spool._set_values: defaults, unless something is already known."""
+        if not lane.remember_spool and lane.spool_id is None and not lane.color:
+            lane.material = self.afc.default_material_type
+            lane.weight = 1000
+
+
+class UnitLogger(Logger):
+    def __getattr__(self, level):
+        return lambda msg, **kw: self.lines.append((level, msg))
+
+
+class Rig:
+    """The module, the fake ACE and AFC's real staging code on lane1."""
+
+    def __init__(self, spools=None, **opts):
+        self.reactor = Reactor()
+        chips = [FeedChip(self.reactor.monotonic), FeedChip(self.reactor.monotonic)]
+        self.chip = chips[0]
+        self.conn = conn = MotionConn(chips, self.reactor)
+        self.unit = unit = StagingAce(conn)
+        self.log = UnitLogger()
+        self.unit_log = UnitLogger()
+        self.afc = afc = types.SimpleNamespace(
+            lanes={}, spoolman='http://spoolman', current=None, logger=self.log,
+            moonraker=Moonraker(spools), reactor=self.reactor, saves=[],
+            default_material_type='PLA', td1_present=False,
+            function=types.SimpleNamespace(is_printing=lambda: False))
+        afc.save_vars = lambda: afc.saves.append(len(afc.saves))
+        afc.spool = InsertSpool(afc)
+        for name, slot in unit._slot_map.items():
+            afc.lanes[name] = HeadLane(name, unit, slot, LANE1_BOWDEN)
+        self.lane = afc.lanes['lane1']
+        printer = Printer(afc)
+        printer.reactor = self.reactor
+        printer.send_event = lambda event, *a: (printer.events[event](*a)
+                                                if event in printer.events else None)
+        unit.__dict__.update(
+            afc=afc, printer=printer, reactor=self.reactor, logger=self.unit_log,
+            clock=self.reactor.monotonic, lanes=afc.lanes, staged={}, mode='direct',
+            skip_factory_autostage=True, stage_initial_dist=330.0, multiplex=False,
+            insert_feed_to_toolhead=True, insert_feed_extra=250.0, insert_feed_step=10.0,
+            retract_speed=100.0, feed_departure_timeout=3.0, calibration_step=10.0,
+            _staging=set(), _empty_since={}, _prev_states_stale=False, _hw_status_time=None,
+            _last_move_error=None, _hub_calibration_saved_lane_load_to_hub={},
+            _unit_load_to_hub=None, _hub_load_suppressed=set())
+        afc.units = {'ACE_1': unit}
+        self.printer_event = printer.send_event
+        self.module = mod.AFC_ACE2_uid(Config(printer, **opts))
+        self.module._handle_ready()
+
+    def tag_at(self, mm, tag):
+        """A tag the reader first sees once the tip is that far in."""
+        self.chip.arriving.append((lambda: self.conn.position(0) >= mm, tag))
+        return tag
+
+    def firmware_knows(self, rfid=2):
+        """The ACE's cached record: the previous spool's, whatever is in now."""
+        self.conn.records[0] = dict(FIRMWARE_RECORD, rfid=rfid)
+
+    def lose_reader_at(self, mm):
+        self.conn.drop_reply = lambda n, method, reg: (
+            method == 'mfrc522_reg_write' and reg == mod.BitFramingReg
+            and bool(self.conn.feeds) and self.conn.position(0) >= mm)
+
+    def scan(self):
+        """The module's half of the staging, then let everything still moving
+        finish: AFC waits for the unit to go ready before it feeds on top."""
+        ctx = ctx_for(self.unit)
+        self.module._handle_stage_probe(self.lane, ctx)
+        self.run_out()
+        return ctx
+
+    def run_out(self):
+        for _ in range(600):
+            self.reactor.pause(self.reactor.monotonic() + 0.25)
+            if not self.conn.busy() and not self.conn._events:
+                self.conn.position(0)
+                return
+        raise AssertionError('the fake ACE never came to rest')
+
+    def stage(self):
+        """A whole staging: the scan, AFC's remainder, the creep."""
+        self.unit._stage_to_toolhead(self.lane)
+        self.run_out()
+
+    def insert(self):
+        """A whole insert, in AFC's own order, and the tag watch after it."""
+        self.unit.on_filament_insert(self.lane, 'gcmd')
+        self.run_out()
+        while self.reactor.callbacks:
+            self.reactor.callbacks.pop(0)(self.reactor.monotonic())
+
+    def console(self):
+        return [msg for level, msg in self.log.lines
+                if level in ('info', 'warning', 'error')]
+
+
+class MotionFakeTests(unittest.TestCase):
+    """The fake itself. A red test below only means something if the fake ACE
+    does what the printer was seen to do."""
+
+    def test_a_healthy_tagless_insert_creeps_eighty_mm_to_the_switch(self):
+        """Five fresh lane1 inserts on the printer: scan 700, remainder 155,
+        and the creep triggered at 80.0mm every time."""
+        rig = Rig()
+        rig.stage()
+        self.assertEqual(rig.conn.feeds[:2], [(0, 700.0, 25.0), (0, 155.0, 100.0)])
+        self.assertEqual(rig.conn.feeds[2:], [(0, 10.0, 100.0)] * 8)
+        self.assertAlmostEqual(rig.conn.position(0), SWITCH_MM)
+        self.assertEqual(rig.unit.staged, {'lane1': True})
+        self.assertEqual(rig.conn.unwinds, [])
+
+    def test_a_healthy_read_credits_where_the_tip_is(self):
+        rig = Rig(spools={NTAG: 7})
+        rig.tag_at(200.0, Tag(NTAG))
+        ctx = rig.scan()
+        self.assertGreater(rig.conn.position(0), 199.0)
+        self.assertAlmostEqual(ctx['fed'], rig.conn.position(0), delta=CREDIT_SLACK_MM)
+
+    def test_length_climbs_both_ways_and_decoder_is_signed(self):
+        """bowden-measure/moves.log: an unwind of 520 left 519 / -500 or so."""
+        rig = Rig()
+        rig.conn.move(0, 1, 100.0, 100.0)
+        rig.run_out()
+        self.assertEqual(rig.module._feed_info(rig.unit, 0), (100.0, 93.0))
+        rig.conn.move(0, -1, 50.0, 100.0)
+        rig.run_out()
+        length, decoder = rig.module._feed_info(rig.unit, 0)
+        self.assertEqual(length, 50.0)
+        self.assertLess(decoder, 0.0)
+        self.assertEqual((rig.conn.position(0), rig.conn.peak[0]), (50.0, 100.0))
+
+    def test_each_feed_fault_moves_what_it_says(self):
+        for fault, raises, moved in (
+                (None, None, 100.0), ('dead', None, 0.0), (('late', 5.0), None, 100.0),
+                (('partial', 40.0), None, 40.0), ('refused', Rejected, 0.0),
+                ('lost_command', mod.ACETimeoutError, 0.0),
+                ('lost_reply', mod.ACETimeoutError, 100.0),
+                ('write_failed', WriteFailed, 100.0)):
+            with self.subTest(fault=fault):
+                rig = Rig()
+                rig.conn._last_move[0] = 535.0
+                rig.conn.feed_faults = {1: fault}
+                if raises is None:
+                    rig.conn.feed_filament(0, 100.0, 25.0)
+                else:
+                    with self.assertRaises(raises):
+                        rig.conn.feed_filament(0, 100.0, 25.0)
+                if fault in ('dead', ('late', 5.0)):
+                    # Nothing has moved yet, so the counter is the last move's
+                    self.assertEqual(rig.conn.counter(0), 535.0)
+                    self.assertFalse(rig.conn.busy())
+                rig.reactor.pause(rig.reactor.now + 10.0)
+                self.assertAlmostEqual(rig.conn.position(0), moved)
+
+    def test_the_wait_wants_a_start_like_the_real_one(self):
+        rig = Rig()
+        rig.conn.feed_faults = {1: 'dead'}
+        rig.conn.feed_filament(0, 700.0, 25.0)
+        self.assertFalse(rig.unit._wait_for_feed_complete(0, 700.0, 25.0))
+        self.assertLess(rig.reactor.now, 4.0)
+        rig.conn.feed_filament(0, 700.0, 25.0)
+        self.assertTrue(rig.unit._wait_for_feed_complete(0, 700.0, 25.0))
+        self.assertAlmostEqual(rig.conn.position(0), 700.0)
+
+    def test_a_busy_unit_refuses_a_second_move(self):
+        rig = Rig()
+        rig.conn.feed_filament(0, 100.0, 25.0)
+        with self.assertRaises(Rejected):
+            rig.conn.feed_filament(0, 100.0, 25.0)
+        rig.conn.stuck_busy = True
+        self.assertFalse(rig.unit._wait_for_ace_ready(timeout=5.0))
+
+
+class TrueDistanceTests(unittest.TestCase):
+    """The credit is never less than what moved. AFC feeds `855 - credit` blind
+    at 100mm/s, so every mm the credit is short goes past the head switch."""
+
+    def assertCredited(self, rig, ctx):
+        moved = rig.conn.position(0)
+        self.assertGreaterEqual(
+            ctx['fed'] + CREDIT_SLACK_MM, moved,
+            f"credited {ctx['fed']:.0f}mm but the tip moved {moved:.0f}mm")
+
+    def assertStagedToSwitch(self, rig):
+        self.assertEqual(rig.conn.unwinds, [], 'the lane was wound back')
+        self.assertEqual(rig.unit.staged, {'lane1': True})
+        self.assertAlmostEqual(rig.conn.position(0), SWITCH_MM, delta=SWITCH_COAST_MM)
+
+    def read_at_200(self, **kw):
+        """A scan that reads its tag at 200mm, so the module brakes there."""
+        rig = Rig(spools={NTAG: 7}, **kw)
+        rig.tag_at(200.0, Tag(NTAG))
+        return rig
+
+    def test_d1_a_feed_whose_reply_is_lost_is_credited(self):
+        rig = Rig()
+        rig.conn.feed_faults = {1: 'lost_reply'}
+        ctx = rig.scan()
+        self.assertAlmostEqual(rig.conn.position(0), 700.0)
+        self.assertCredited(rig, ctx)
+
+    def test_d1_a_finished_feed_that_reads_like_the_last_move_is_credited(self):
+        """The last move was a 700mm scan too, so the counter reads 700 before
+        this feed and 700 after it. Looked at once, after the reply was given up
+        for lost, that is a feed that never moved. It moved 700mm."""
+        rig = Rig()
+        rig.conn._last_move[0] = 700.0
+        rig.conn.feed_faults = {1: 'lost_reply'}
+        ctx = rig.scan()
+        self.assertAlmostEqual(rig.conn.position(0), 700.0)
+        self.assertCredited(rig, ctx)
+
+    def test_d1_a_feed_nobody_could_watch_is_credited(self):
+        """The same, and the unit answers nothing else either until the move is
+        over. Every sample there is says nothing moved."""
+        for muted in (10.0, 29.0, 34.0):
+            with self.subTest(muted=muted):
+                rig = Rig()
+                rig.conn._last_move[0] = 700.0
+                rig.conn.feed_faults = {1: 'lost_reply'}
+                real = rig.conn.feed_filament
+
+                def feed(*a, rig=rig, real=real, muted=muted, **kw):
+                    rig.conn.mute_until = rig.reactor.now + muted
+                    return real(*a, **kw)
+                rig.conn.feed_filament = feed
+                ctx = rig.scan()
+                self.assertAlmostEqual(rig.conn.position(0), 700.0)
+                self.assertCredited(rig, ctx)
+
+    def test_d1_a_lost_reply_does_not_stop_the_scan(self):
+        """The unit is feeding, so the read goes on, and is not kept waiting for
+        a reply that takes longer to give up on than the whole move."""
+        rig = self.read_at_200()
+        rig.conn.feed_faults = {1: 'lost_reply'}
+        ctx = rig.scan()
+        self.assertEqual(rig.lane.spool_id, 7)
+        self.assertLess(rig.conn.position(0), 300.0)
+        self.assertCredited(rig, ctx)
+
+    def test_a_feed_that_stops_by_itself_is_credited_what_it_moved(self):
+        rig = Rig()
+        rig.conn.feed_faults = {1: ('partial', 400.0)}
+        rig.stage()
+        self.assertStagedToSwitch(rig)
+
+    def test_a_feed_that_starts_late_is_credited(self):
+        rig = Rig()
+        rig.conn.feed_faults = {1: ('late', 3.0)}
+        ctx = rig.scan()
+        self.assertAlmostEqual(rig.conn.position(0), 700.0)
+        self.assertCredited(rig, ctx)
+
+    def test_d2_a_write_failure_after_the_frame_went_out_is_credited(self):
+        rig = Rig()
+        rig.conn.feed_faults = {1: 'write_failed'}
+        ctx = rig.scan()
+        self.assertGreater(rig.conn.position(0), 0.0)
+        self.assertCredited(rig, ctx)
+
+    def test_d3_a_slip_behind_a_lost_settle_reading_is_credited(self):
+        """The stop is acked, the slot runs on for 5s, and one of the readings
+        that would have shown it never comes back."""
+        for nth in (1, 2, 3):
+            with self.subTest(lost_reading=nth):
+                rig = self.read_at_200()
+                rig.conn.stop_lag = 5.0
+                rig.conn.lose_info_after_stop = {nth}
+                ctx = rig.scan()
+                self.assertGreater(rig.conn.position(0), 300.0)
+                self.assertCredited(rig, ctx)
+
+    def test_d3_a_lost_settle_reading_does_not_lose_the_measurement(self):
+        """The slot stopped at once; only the first reading went missing."""
+        rig = self.read_at_200()
+        rig.conn.lose_info_after_stop = {1}
+        ctx = rig.scan()
+        self.assertAlmostEqual(ctx['fed'], rig.conn.position(0), delta=CREDIT_SLACK_MM)
+
+    def test_a_slot_never_confirmed_idle_is_credited_the_whole_scan(self):
+        rig = self.read_at_200()
+        rig.conn.no_counter = True
+        rig.conn.after_stop = (0.0, lambda: setattr(rig.conn, 'stuck_busy', True))
+        ctx = ctx_for(rig.unit)
+        rig.module._handle_stage_probe(rig.lane, ctx)
+        self.assertEqual(ctx['fed'], 700.0)
+
+    def test_a_counter_that_never_moved_is_not_this_feeds(self):
+        """The slot feeds 200mm with the last move's 150 stuck on the counter."""
+        rig = self.read_at_200()
+        rig.conn.counter = lambda slot: 150.0
+        self.assertCredited(rig, rig.scan())
+
+    def test_a_counter_restarted_behind_a_lost_reading_is_not_this_feeds(self):
+        """A short move that is not ours starts right after the stop, and the one
+        reading that would have shown the counter drop never arrives."""
+        rig = Rig(spools={NTAG: 7})
+        rig.tag_at(300.0, Tag(NTAG))
+        rig.conn.after_stop = (0.05, lambda: rig.conn.move(0, 1, 100.0, 100.0))
+        rig.conn.lose_info_after_stop = {1}
+        ctx = rig.scan()
+        self.assertGreater(rig.conn.position(0), 399.0)
+        self.assertCredited(rig, ctx)
+
+    def test_a_counter_that_ran_backwards_is_not_this_feeds(self):
+        rig = Rig()
+        watch = mod.FeedWatch(rig.module, rig.unit, rig.conn, 0, rig.lane, 700.0, 25.0)
+        watch.before = (535.0, 498.0)
+        self.assertFalse(watch.is_ours({'after': 535.0, 'decoder': 498.0}))
+        self.assertFalse(watch.is_ours({'after': 536.0, 'decoder': -498.0}))
+        self.assertTrue(watch.is_ours({'after': 536.0, 'decoder': 498.0}))
+
+    def test_d4_a_slow_brake_without_a_counter_is_credited(self):
+        """Three stops never arrive, 2s each, and the slot feeds through all of
+        them. Without a counter the clock is the only account there is."""
+        rig = self.read_at_200()
+        rig.conn.no_counter = True
+        rig.conn.stop_faults = ['lost_command'] * 3
+        ctx = rig.scan()
+        self.assertGreater(rig.conn.position(0), 300.0)
+        self.assertCredited(rig, ctx)
+
+    def test_d5_a_centring_step_whose_reply_is_lost_is_credited(self):
+        rig = Rig(spools={NTAG: 7})
+        rig.tag_at(200.0, Tag(NTAG, readable=lambda: False))
+        rig.conn.feed_faults = {2: 'lost_reply'}
+        ctx = rig.scan()
+        self.assertEqual(rig.conn.feeds[1], (0, mod.CENTRE_STEP_MM, 25.0))
+        self.assertCredited(rig, ctx)
+
+    def test_d6_an_ejects_rollback_inside_the_scan_never_lowers_the_credit(self):
+        """2026-12-21 03:12:41: the scan's feed had ended, the poll had not, and
+        a UI eject wound the same slot back 535mm. `length` climbs on that too."""
+        def rollback(rig):
+            return lambda: rig.conn.move(0, -1, 535.0, 100.0)
+        with self.subTest('after the feed ran out, no tag'):
+            rig = Rig()
+            rig.conn.after_idle = (7.6, rollback(rig))
+            ctx = rig.scan()
+            self.assertAlmostEqual(rig.conn.peak[0], 700.0)
+            self.assertAlmostEqual(rig.conn.position(0), 165.0)
+            self.assertCredited(rig, ctx)
+        with self.subTest('during the settle after a read'):
+            rig = self.read_at_200()
+            rig.conn.after_stop = (0.3, rollback(rig))
+            ctx = rig.scan()
+            self.assertLess(rig.conn.position(0), 0.0)
+            self.assertCredited(rig, ctx)
+
+    def test_d7_a_foreign_feed_during_the_settle_is_credited(self):
+        """2026-12-21 03:17:38: 190mm of scan, then a second staging put 744mm
+        more on the slot while the brake was still settling."""
+        rig = self.read_at_200()
+        rig.conn.after_stop = (0.3, lambda: rig.conn.move(0, 1, 744.0, 70.0))
+        ctx = rig.scan()
+        self.assertGreater(rig.conn.position(0), 900.0)
+        self.assertCredited(rig, ctx)
+
+    def test_d8_a_dead_scan_feed_still_reaches_the_switch(self):
+        """2026-12-22 18:56: acked, never moved, credited 700, and the lane
+        ended 480mm short and was wound back."""
+        rig = Rig()
+        rig.conn._last_move[0] = 535.0
+        rig.conn.feed_faults = {1: 'dead'}
+        rig.stage()
+        self.assertStagedToSwitch(rig)
+
+    def test_d9_a_scan_feed_that_never_arrives_still_reaches_the_switch(self):
+        rig = Rig()
+        rig.conn.feed_faults = {1: 'lost_command'}
+        rig.stage()
+        self.assertStagedToSwitch(rig)
+
+    def test_d9_a_dead_feed_whose_stops_are_lost_still_reaches_the_switch(self):
+        rig = Rig()
+        rig.conn.feed_faults = {1: 'dead'}
+        rig.conn.stop_faults = ['lost_command'] * 2
+        rig.stage()
+        self.assertStagedToSwitch(rig)
+
+    def test_d10_a_scan_started_deep_in_the_tube_stops_at_the_switch(self):
+        for start in (300.0, 600.0):
+            with self.subTest(start=start):
+                rig = Rig()
+                rig.conn.place(0, start)
+                rig.stage()
+                self.assertLessEqual(
+                    rig.conn.peak[0], SWITCH_MM + SWITCH_COAST_MM,
+                    f"the tip went {rig.conn.peak[0] - SWITCH_MM:.0f}mm past the head switch")
+
+    def test_d10_a_switch_that_already_sees_filament_gets_no_feed(self):
+        rig = Rig()
+        rig.conn.place(0, SWITCH_MM + 1.0)
+        ctx = rig.scan()
+        self.assertEqual(rig.conn.feeds, [])
+        self.assertEqual(ctx['fed'], LANE1_STAGING)     # AFC has nothing to add
+
+    def test_d10_a_centring_step_stops_at_the_switch(self):
+        """The tag is read 5mm short of the switch and does not read cleanly."""
+        rig = Rig(spools={NTAG: 7})
+        rig.conn.place(0, 730.0)
+        rig.tag_at(SWITCH_MM - 5.0, Tag(NTAG, readable=lambda: False))
+        ctx = rig.scan()
+        self.assertEqual(rig.lane.spool_id, 7)
+        self.assertLessEqual(rig.conn.peak[0], SWITCH_MM + 2.0)
+        self.assertEqual(ctx['fed'], LANE1_STAGING)
+
+    def test_d10_the_switch_stops_a_feed_whose_reply_is_still_awaited(self):
+        rig = Rig()
+        rig.conn.place(0, SWITCH_MM - 25.0)             # one second away
+        rig.conn.feed_faults = {1: 'lost_reply'}
+        rig.scan()
+        self.assertLessEqual(rig.conn.peak[0], SWITCH_MM + 2.0)
+
+    def test_the_timers_are_gone_once_the_scan_is_over(self):
+        for fault in (None, 'refused', 'dead', 'lost_reply'):
+            with self.subTest(fault=fault):
+                rig = Rig()
+                rig.conn.feed_faults = {1: fault}
+                rig.scan()
+                self.assertEqual(rig.reactor.timers, [])
+
+    def test_a_switch_that_cannot_be_read_does_not_raise_out_of_its_timer(self):
+        rig = Rig()
+        rig.unit._head_switch_now = lambda lane: 1 / 0
+        ctx = rig.scan()
+        self.assertCredited(rig, ctx)
+        self.assertEqual(sum('head switch could not be read' in msg for msg in rig.console()), 1)
+
+    def test_d11_a_refused_feed_credits_nothing(self):
+        rig = Rig()
+        rig.conn.feed_faults = {1: 'refused'}
+        ctx = rig.scan()
+        self.assertEqual(len(rig.conn.feeds), 1)
+        self.assertEqual(rig.conn.position(0), 0.0)
+        self.assertEqual(ctx['fed'], 0.0)
+
+    def test_d11_a_refused_feed_credits_nothing_without_a_counter_either(self):
+        """The unit said no, so nothing has to be measured. A write that failed
+        says no such thing, whatever its text looks like."""
+        rig = Rig()
+        rig.conn.no_counter = True
+        rig.conn.feed_faults = {1: 'refused'}
+        self.assertEqual(rig.scan()['fed'], 0.0)
+        not_sent = rig.module._feed_not_sent
+        self.assertTrue(not_sent(Exception('ACE2 not connected')))
+        self.assertFalse(not_sent(Exception('ACE2 write failed: code=5, not connected')))
+        self.assertFalse(not_sent(mod.ACETimeoutError("ACE2 command 'feed_filament' timed out")))
+
+    def test_d12_a_unit_that_never_goes_ready_is_sent_no_feed(self):
+        rig = Rig()
+        rig.conn.stuck_busy = True
+        ctx = ctx_for(rig.unit)
+        rig.module._handle_stage_probe(rig.lane, ctx)
+        self.assertEqual(rig.conn.feeds, [], 'a feed was sent to a unit that is not ready')
+        self.assertEqual(ctx['fed'], 0.0)
+
+    def test_d13_a_dead_head_switch_never_takes_the_travel_past_the_cap(self):
+        for tagged in (False, True):
+            with self.subTest(tagged=tagged):
+                rig = self.read_at_200() if tagged else Rig()
+                rig.lane.dead_switch = True
+                rig.stage()
+                self.assertEqual(len(rig.conn.unwinds), 1)
+                self.assertGreater(rig.conn.peak[0], SWITCH_MM)
+                self.assertLessEqual(rig.conn.peak[0], TRAVEL_CAP_MM + CREDIT_SLACK_MM)
+
+
+class FeedEndTests(unittest.TestCase):
+    """The scan ends soon after its feed does, and never before: AFC feeds the
+    rest of the staging the moment the hook returns."""
+
+    def scan(self, rig):
+        ctx = ctx_for(rig.unit)
+        began = rig.reactor.monotonic()
+        rig.module._handle_stage_probe(rig.lane, ctx)
+        self.assertFalse(rig.conn.busy(), 'handed back to AFC with the slot still moving')
+        self.assertGreaterEqual(ctx['fed'] + 1.0, rig.conn.position(0))
+        return ctx, rig.reactor.monotonic() - began
+
+    def wait_calls(self, rig):
+        calls = []
+        real = rig.unit._wait_for_feed_complete
+        rig.unit._wait_for_feed_complete = lambda *a, **kw: (calls.append(a), real(*a, **kw))[1]
+        return calls
+
+    def test_nothing_waits_on_a_feed_that_is_over(self):
+        rig = Rig()
+        calls = self.wait_calls(rig)
+        ctx, took = self.scan(rig)
+        self.assertEqual(ctx['fed'], 700.0)
+        self.assertEqual(calls, [])
+        # The parked poll, 28s of feed, and the checks that it is over
+        self.assertLess(took, 34.0)
+
+    def test_a_feed_that_stopped_early_is_noticed(self):
+        rig = Rig()
+        rig.conn.feed_faults = {1: ('partial', 300.0)}
+        _ctx, took = self.scan(rig)
+        self.assertLess(took, 20.0)
+
+    def test_a_counter_that_freezes_does_not_end_a_running_feed(self):
+        for seconds in (3.0, 60.0):
+            with self.subTest(seconds=seconds):
+                rig = Rig()
+                real = rig.conn.counter
+
+                def counter(slot, rig=rig, real=real, seconds=seconds):
+                    move = rig.conn.moves.get(slot)
+                    now = rig.reactor.monotonic()
+                    if move and move.start + 6.0 <= now < move.start + 6.0 + seconds:
+                        return 150.0
+                    return real(slot)
+                rig.conn.counter = counter
+                self.scan(rig)
+
+    def status_lies(self, rig, lie):
+        """`lie(n)` is what the nth status reading of the feed says instead, None
+        for the truth."""
+        real = rig.conn.get_status
+        count = []
+
+        def status(timeout=3.0):
+            if not rig.conn.feeds:
+                return real(timeout)
+            count.append(1)
+            told = lie(len(count))
+            return real(timeout) if told is None else told
+        rig.conn.get_status = status
+
+    IDLE = {'status': 'ready', 'slots': [{'status': 'ready', 'slot_status': 'ready'}] * 4}
+
+    def slow(self):
+        """The unit can feed slower than it was told, so the tag can still be on
+        its way when the feed was due to be over."""
+        rig = Rig(spools={NTAG: 7})
+        begin = rig.conn._begin
+        rig.conn._begin = lambda slot, sign, length, speed, delay=0.: begin(
+            slot, sign, length, speed * 0.7, delay)
+        rig.tag_at(650.0, Tag(NTAG))
+        return rig
+
+    def test_one_wrong_idle_reading_does_not_end_a_slow_feed(self):
+        rig = self.slow()
+        self.status_lies(rig, lambda n: self.IDLE if n % 2 else None)
+        self.scan(rig)
+        self.assertEqual(rig.lane.spool_id, 7, rig.console())
+
+    def test_no_answer_is_not_an_idle_reading(self):
+        rig = self.slow()
+
+        def silent(n):
+            raise mod.ACETimeoutError('no status')
+        self.status_lies(rig, silent)
+        self.scan(rig)
+        self.assertEqual(rig.lane.spool_id, 7, rig.console())
+
+    def test_a_status_that_never_answers_leaves_it_to_the_counter(self):
+        rig = Rig()
+
+        def silent(n):
+            raise mod.ACETimeoutError('no status')
+        self.status_lies(rig, silent)
+        ctx, _took = self.scan(rig)
+        self.assertEqual(ctx['fed'], 700.0)
+
+    def test_a_unit_that_stays_busy_still_ends(self):
+        rig = Rig()
+        self.status_lies(rig, lambda n: {'status': 'busy', 'slots': []})
+        ctx, took = self.scan(rig)
+        self.assertEqual(ctx['fed'], 700.0)
+        self.assertLess(took, 140.0)
+
+
+class UnreadTagTests(unittest.TestCase):
+    """A tag that was not read, for whatever reason, leaves an unknown spool:
+    black, 1000g, no material, no spool id. Never the previous spool's data.
+
+    These run AFC's whole insert, which first puts the firmware's cached record
+    (the previous spool's) on the lane, so `kept` here is what the printer shows."""
+
+    #: Whether AFC still puts the ACE's cached record on the lane. The module
+    #: turns that off; UnreadTagWithCachedRecordTests runs all this with it on.
+    cached = False
+
+    def rig(self, **kw):
+        rig = Rig(**kw)
+        rig.firmware_knows()
+        if self.cached:
+            rig.unit._uses_firmware_rfid = True
+        return rig
+
+    def assertUnknownSpool(self, rig):
+        wrong = {field: getattr(rig.lane, field) for field, value in BARE_LANE.items()
+                 if getattr(rig.lane, field) != value}
+        self.assertEqual(wrong, {}, 'the lane still carries a spool it cannot vouch for')
+
+    def assertRecordKept(self, rig):
+        self.assertEqual((rig.lane.material, rig.lane.color, rig.lane.spool_vendor),
+                         ('PLA', '#003594', 'Anycubic'))
+
+    def test_the_insert_puts_the_firmwares_record_on_the_lane_first(self):
+        """What there is to keep: without the module's scan the lane wears it."""
+        rig = self.rig(stage_read=False, read_on_insert=False)
+        rig.insert()
+        self.assertRecordKept(rig)
+
+    def insert_twice(self, rig, when):
+        """AFC starts one insert twice (seen on the printer): the second one is
+        turned away by the staging claim and ends first. `when` says at which
+        point of the first one's staging it lands."""
+        done = []
+
+        def again():
+            if not done and when():
+                done.append(True)
+                rig.unit.on_filament_insert(rig.lane, 'gcmd')
+        real_pause = rig.reactor.pause
+
+        def pause(until):
+            result = real_pause(until)
+            if rig.lane.name in rig.unit._staging:
+                again()
+            return result
+        rig.reactor.pause = pause
+        rig.insert()
+        self.assertTrue(done, 'the second insert never landed')
+        self.assertTrue(any('already staging' in msg for _lvl, msg in rig.unit_log.lines))
+
+    MOMENTS = {
+        'before the scan feed': lambda rig: True,
+        'during the scan feed': lambda rig: rig.conn.position(0) >= 100.0,
+        'after the tag was read': lambda rig: bool(rig.lane.spool_id),
+        'during the creep': lambda rig: rig.conn.position(0) >= 860.0,
+    }
+
+    def test_an_insert_started_twice_keeps_the_spool_its_tag_named(self):
+        for name, when in self.MOMENTS.items():
+            with self.subTest(name):
+                rig = self.rig(spools={NTAG: 7})
+                rig.tag_at(300.0, Tag(NTAG))
+                real = rig.module._insert_read
+
+                def at_rest(lane, mark, rig=rig, real=real):
+                    # The feed has turned the tag away from the reader
+                    rig.chip.tags = []
+                    real(lane, mark)
+                rig.module._insert_read = at_rest
+                self.insert_twice(rig, lambda rig=rig, when=when: when(rig))
+                self.assertEqual(rig.lane.spool_id, 7, rig.console())
+                self.assertFalse(any('unknown spool' in msg for msg in rig.console()),
+                                 rig.console())
+
+    def test_an_insert_started_twice_without_a_tag_ends_unknown(self):
+        for name in ('before the scan feed', 'during the scan feed', 'during the creep'):
+            with self.subTest(name):
+                rig = self.rig()
+                self.insert_twice(rig, lambda rig=rig, w=self.MOMENTS[name]: w(rig))
+                self.assertUnknownSpool(rig)
+                self.assertEqual(len([m for m in rig.console() if 'unknown spool' in m]), 1,
+                                 rig.console())
+
+    def tagged(self):
+        rig = self.rig(spools={NTAG: 7})
+        rig.chip.tags = [Tag(NTAG)]
+        rig.insert()
+        self.assertEqual(rig.lane.spool_id, 7)
+        rig.chip.tags = []
+        return rig
+
+    def at_rest_again(self, rig):
+        rig.module._handle_post_insert(rig.lane)
+        while rig.reactor.callbacks:
+            rig.reactor.callbacks.pop(0)(rig.reactor.monotonic())
+
+    def test_a_later_miss_never_undoes_a_tag_read_in_the_same_insert(self):
+        rig = self.tagged()
+        self.at_rest_again(rig)
+        self.assertEqual(rig.lane.spool_id, 7)
+        self.assertTrue(any('keeps spool 7' in msg for msg in rig.console()), rig.console())
+
+    def test_a_second_miss_mid_print_never_undoes_the_first_read(self):
+        """Nothing is staged mid-print, so both starts get an at-rest read."""
+        rig = self.mid_print(spools={NTAG: 7})
+        rig.chip.tags = [Tag(NTAG)]
+        rig.insert()
+        self.assertEqual(rig.lane.spool_id, 7)
+        rig.chip.tags = []
+        self.at_rest_again(rig)
+        self.assertEqual(rig.lane.spool_id, 7)
+
+    def test_the_next_insert_does_not_inherit_the_last_ones_tag(self):
+        """Mid-print, so only the at-rest read runs, and it misses."""
+        rig = self.tagged()
+        rig.afc.function.is_printing = lambda: True
+        rig.insert()
+        self.assertUnknownSpool(rig)
+
+    def overwritten(self, change):
+        rig = self.rig(spools={NTAG: 7})
+        rig.chip.tags = [Tag(NTAG)]
+        rig.scan()
+        self.assertEqual(rig.lane.spool_id, 7)
+        change(rig)
+        rig.module._handle_post_insert(rig.lane)
+        return rig
+
+    def test_the_tags_spool_is_set_again_when_afc_wrote_over_it(self):
+        def cached(rig):
+            rig.lane.color = '#003594'
+        def cleared(rig):
+            rig.afc.spool.clear_values(rig.lane, cancel_lookups=False)
+        for change in (cached, cleared):
+            with self.subTest(change.__name__):
+                calls = []
+                def spy(rig, change=change):
+                    change(rig)
+                    real = rig.afc.spool.set_spoolID
+                    rig.afc.spool.set_spoolID = lambda lane, sid, **kw: (
+                        calls.append(sid), real(lane, sid, **kw))[1]
+                rig = self.overwritten(spy)
+                self.assertEqual(calls, [7])
+                self.assertEqual(rig.lane.spool_id, 7)
+
+    def test_the_tags_spool_does_not_replace_what_the_user_set(self):
+        rig = self.overwritten(lambda rig: self.set_by_hand(rig, spool_id=12))
+        self.assertEqual(rig.lane.spool_id, 12)
+
+    def test_the_tags_spool_is_not_put_on_a_lane_that_was_emptied(self):
+        def out(rig):
+            rig.lane.prep_state = False
+            rig.afc.spool.clear_values(rig.lane, cancel_lookups=False)
+        self.assertIsNone(self.overwritten(out).lane.spool_id)
+
+    def test_t1_a_dead_feed_says_the_tag_could_not_be_read(self):
+        rig = self.rig()
+        rig.conn.feed_faults = {1: 'dead'}
+        rig.insert()
+        self.assertUnknownSpool(rig)
+        console = '\n'.join(rig.console())
+        self.assertIn('could not be read', console)
+        self.assertNotIn('no tag', console)
+
+    def test_spool_that_turned_before_the_first_poll_was_not_looked_at(self):
+        """The reply is lost and the reader sits idle for the 4s it is waited
+        for. The rest of the scan is under a full turn, so it proves nothing."""
+        rig = self.rig()
+        rig.conn.feed_faults = {1: 'lost_reply'}
+        rig.insert()
+        self.assertUnknownSpool(rig)
+        console = '\n'.join(rig.console())
+        self.assertIn('could not be read', console)
+        self.assertNotIn('no tag', console)
+
+    def test_a_scan_vouches_for_the_register_commands(self):
+        """One failed at-rest read after good scans is a failed read, not a
+        firmware that has no register commands and is never asked again."""
+        rig = self.rig()
+        rig.insert()
+        rig.conn.drop_reply = lambda n, method, reg: True
+        self.assertIn('error', rig.module.read_lane(rig.lane, 0.5))
+        self.assertIsNone(rig.module._unit_blocked(rig.unit))
+
+    def test_t2_a_reader_lost_early_leaves_an_unknown_spool(self):
+        rig = self.rig()
+        rig.lose_reader_at(200.0)
+        rig.insert()
+        self.assertUnknownSpool(rig)
+
+    def test_t3_a_reader_busy_with_the_other_lane_leaves_an_unknown_spool(self):
+        rig = self.rig()
+        rig.module._busy.add((rig.unit.name, 0))
+        rig.insert()
+        self.assertUnknownSpool(rig)
+
+    def test_t4_two_tags_at_once_leave_an_unknown_spool(self):
+        rig = self.rig()
+        rig.chip.capture = False
+        rig.chip.tags = [Tag(NTAG), Tag('04112233445566')]
+        rig.insert()
+        self.assertTrue(any('two tags answered at once' in msg for msg in rig.console()),
+                        rig.console())
+        self.assertUnknownSpool(rig)
+
+    def test_t5_a_scan_too_short_for_a_full_turn_leaves_an_unknown_spool(self):
+        rig = self.rig(stage_scan_dist=400.0)
+        rig.insert()
+        self.assertEqual(rig.conn.feeds[0], (0, 400.0, 25.0))
+        self.assertUnknownSpool(rig)
+
+    def restage(self, rig):
+        """`lane1 is loaded but not staged, staging it to the hub`: straight to
+        the staging, with no insert around it and no post_insert after it."""
+        stale(rig.lane)
+        rig.unit.prep_post_load(rig.lane, 'gcmd')
+        rig.run_out()
+
+    def test_t6_a_restage_that_finds_no_tag_leaves_an_unknown_spool(self):
+        rig = self.rig()
+        self.restage(rig)
+        self.assertUnknownSpool(rig)
+
+    def test_t6_a_restage_that_loses_the_reader_leaves_an_unknown_spool(self):
+        rig = self.rig()
+        rig.lose_reader_at(200.0)
+        self.restage(rig)
+        self.assertUnknownSpool(rig)
+
+    def test_t7_remember_spool_keeps_the_data_however_the_read_failed(self):
+        for case in ('no tag', 'dead feed', 'reader lost', 'reader busy'):
+            with self.subTest(case=case):
+                rig = self.rig()
+                rig.lane.remember_spool = True
+                rig.lane.spool_id = 41
+                if case == 'dead feed':
+                    rig.conn.feed_faults = {1: 'dead'}
+                elif case == 'reader lost':
+                    rig.lose_reader_at(200.0)
+                elif case == 'reader busy':
+                    rig.module._busy.add((rig.unit.name, 0))
+                rig.insert()
+                self.assertEqual(rig.lane.spool_id, 41)
+                self.assertNotEqual(rig.lane.color, mod.BARE_COLOR)
+                if self.cached:
+                    self.assertRecordKept(rig)
+
+    def test_t8_a_tag_that_reads_gets_its_spool(self):
+        rig = self.rig(spools={NTAG: 7})
+        rig.tag_at(200.0, Tag(NTAG))
+        rig.insert()
+        self.assertEqual(rig.lane.spool_id, 7)
+        self.assertNotEqual(rig.lane.color, mod.BARE_COLOR)
+        self.assertEqual(rig.unit.staged, {'lane1': True})
+
+    def test_t9_the_insert_tag_watch_does_not_refill_the_lane(self):
+        """The record was not there when AFC asked, so AFC keeps asking for 60s
+        and would apply it when it turns up."""
+        rig = self.rig()
+        rig.firmware_knows(rfid=1)
+        ran = []
+        real = rig.unit._wait_for_ace_ready
+        rig.unit._wait_for_ace_ready = lambda *a, **kw: (ran.append(1), rig.firmware_knows(),
+                                                         real(*a, **kw))[-1]
+        rig.insert()
+        self.assertTrue(ran)
+        self.assertEqual(rig.conn.records[0]['rfid'], 2)
+        self.assertUnknownSpool(rig)
+
+    def restart(self, rig):
+        """AFC's connect step, on a lane already restored from AFC's saved
+        data: it reads each slot's cached record and applies it."""
+        rig.unit._slot_inventory = [{} for _ in range(4)]
+        if rig.unit._uses_firmware_rfid:                    # _sync_inventory
+            rig.unit._refresh_slot_inventory(0)
+        rig.unit._slot_inventory[0]['status'] = 'ready'
+        rig.unit._sync_slot_loaded_state()
+        rig.module._handle_connected(rig.unit, False)
+        # PREP's system_Test, which applies whatever the inventory holds
+        type(rig.unit)._sync_slot_loaded_state.__globals__['apply_filament_defaults'](
+            rig.lane, rig.unit._slot_inventory[0])
+
+    def test_t9_a_restart_leaves_an_unknown_spool_as_it_was(self):
+        """User decision 2026-12-22: after a restart a lane shows what it
+        showed before, not what the ACE last recognised."""
+        rig = self.rig()
+        rig.insert()
+        self.assertUnknownSpool(rig)
+        self.restart(rig)
+        self.assertUnknownSpool(rig)
+
+    def test_t9_a_restart_leaves_a_known_spool_as_it_was(self):
+        rig = self.rig()
+        before = {'spool_id': 7, 'material': 'PETG', 'color': '#ff8800', 'weight': 640,
+                  'extruder_temp': 245, 'bed_temp': 80, 'spool_vendor': 'Prusament'}
+        for field, value in before.items():
+            setattr(rig.lane, field, value)
+        self.restart(rig)
+        self.assertEqual({field: getattr(rig.lane, field) for field in before}, before)
+
+
+    def test_an_insert_does_not_ask_the_ace_for_its_record(self):
+        """That query is what times out for 3s and makes AFC start the insert twice."""
+        rig = self.rig()
+        asked = []
+        real = rig.conn.get_filament_info
+        rig.conn.get_filament_info = lambda *a, **kw: (asked.append(a), real(*a, **kw))[1]
+        rig.insert()
+        self.assertEqual(asked, [])
+
+    def test_a_tag_spoolman_does_not_know_does_not_show_the_previous_spool(self):
+        rig = self.rig()
+        rig.chip.tags = [Tag(NTAG)]
+        rig.insert()
+        self.assertTrue(any('not linked' in msg for msg in rig.console()), rig.console())
+        self.assertIsNone(rig.lane.spool_id)
+        self.assertNotEqual(rig.lane.color, '#003594')
+        self.assertNotEqual(rig.lane.spool_vendor, 'Anycubic')
+
+    def test_t10_a_mid_print_insert_that_reads_no_tag_leaves_an_unknown_spool(self):
+        """User decision 2026-12-22. No staging feed runs during a print, so
+        the at-rest read is the only one, and it usually misses."""
+        rig = self.rig()
+        rig.afc.function.is_printing = lambda: True
+        rig.insert()
+        self.assertEqual(rig.conn.feeds, [])
+        self.assertTrue(any('the spool was not moved' in msg for msg in rig.console()),
+                        rig.console())
+        self.assertUnknownSpool(rig)
+
+    def mid_print(self, **kw):
+        rig = self.rig(**kw)
+        rig.afc.function.is_printing = lambda: True
+        return rig
+
+    def set_by_hand(self, rig, **fields):
+        """AFC's own SET_ commands: each counts the lane's generation up."""
+        rig.lane._spool_request_generation += 1
+        for field, value in fields.items():
+            setattr(rig.lane, field, value)
+
+    def test_t10_a_unit_that_stays_busy_or_a_read_that_fails_leaves_an_unknown_spool(self):
+        with self.subTest('busy'):
+            rig = self.mid_print()
+            rig.unit._operation_active = True
+            rig.insert()
+            self.assertUnknownSpool(rig)
+        with self.subTest('exception'):
+            rig = self.mid_print()
+            rig.module.read_lane = lambda *a: 1 / 0
+            rig.insert()
+            self.assertUnknownSpool(rig)
+        with self.subTest('reader not answering, first read on this connection'):
+            rig = self.mid_print()
+            rig.conn.drop_reply = lambda n, method, reg: True
+            rig.insert()
+            self.assertUnknownSpool(rig)
+
+    def test_t10_only_the_neighbours_tag_leaves_an_unknown_spool(self):
+        rig = self.mid_print(spools={NTAG: 7})
+        rig.chip.tags = [Tag(NTAG)]
+        rig.afc.lanes['lane2'].spool_id = 7
+        rig.insert()
+        self.assertUnknownSpool(rig)
+
+    def test_a_spool_set_by_hand_while_the_read_waits_is_kept(self):
+        """The at-rest read can wait 90s for the unit. The user can have put the
+        lane right in that time."""
+        for by_hand in ({'spool_id': 12}, {'material': 'PETG', 'color': '#ff8800'}):
+            with self.subTest(by_hand=by_hand):
+                rig = self.mid_print()
+                rig.unit._operation_active = True
+                rig.conn._schedule(20.0, lambda rig=rig, by_hand=by_hand:
+                                   self.set_by_hand(rig, **by_hand))
+                real = rig.module._unit_idle
+                rig.module._unit_idle = lambda unit, rig=rig, real=real: (rig.conn._sync(),
+                                                                          real(unit))[1]
+                rig.insert()
+                for field, value in by_hand.items():
+                    self.assertEqual(getattr(rig.lane, field), value, field)
+                self.assertTrue(any('set by hand' in msg for msg in rig.console()
+                                    if 'the lane keeps' in msg), rig.console())
+
+    def test_a_spool_set_by_hand_during_the_scan_is_kept(self):
+        rig = self.rig()
+        done = []
+
+        def correct_it():
+            if not done and rig.conn.position(0) >= 300.0:
+                done.append(self.set_by_hand(rig, spool_id=12))
+            return False
+        rig.chip.arriving.append((correct_it, None))
+        rig.insert()
+        self.assertEqual(rig.lane.spool_id, 12)
+
+    def test_a_spool_id_spoolman_did_not_know_is_not_a_correction(self):
+        """AFC counts the command, but nothing was set."""
+        rig = self.mid_print()
+        rig.unit._operation_active = True
+        real = rig.module._unit_idle
+        rig.module._unit_idle = lambda unit: (self.set_by_hand(rig), real(unit))[1]
+        rig.insert()
+        self.assertUnknownSpool(rig)
+
+    def test_afcs_own_tag_watch_is_not_a_correction(self):
+        """It puts the firmware's cached record on the lane while the read waits."""
+        rig = self.mid_print()
+        rig.unit._operation_active = True
+        real = rig.module._unit_idle
+        rig.module._unit_idle = lambda unit: (setattr(rig.lane, 'color', '#123456'),
+                                              real(unit))[1]
+        rig.insert()
+        self.assertUnknownSpool(rig)
+
+    def test_a_correction_after_the_scan_survives_the_end_of_the_insert(self):
+        rig = self.rig()
+        ctx = rig.scan()
+        self.assertTrue(ctx['done'])
+        self.assertUnknownSpool(rig)
+        self.set_by_hand(rig, spool_id=12)
+        rig.module._handle_post_insert(rig.lane)
+        self.assertEqual(rig.lane.spool_id, 12)
+
+    def test_a_spool_that_is_out_again_gets_no_dummy_values(self):
+        with self.subTest('during the scan'):
+            rig = self.rig()
+            rig.lose_reader_at(200.0)
+            rig.unit._slot_reports_empty = lambda slot: bool(rig.conn.feeds)
+            stale(rig.lane)
+            ctx = rig.scan()
+            self.assertTrue(ctx['removed'])
+            self.assertEqual(rig.lane.spool_id, STALE_LANE['spool_id'])
+        with self.subTest('mid-print'):
+            rig = self.mid_print()
+            rig.module._read_and_apply = lambda lane, *a: (setattr(lane, 'prep_state', False),
+                                                           ('no tag', False))[1]
+            rig.insert()
+            self.assertNotEqual(rig.lane.color, mod.BARE_COLOR)
+            if self.cached:
+                self.assertRecordKept(rig)
+
+    def test_firmware_without_register_commands_keeps_the_aces_own_read(self):
+        """There the ACE's own tag read is the only source the lane has."""
+        for printing in (False, True):
+            with self.subTest(printing=printing):
+                rig = self.rig()
+                rig.afc.function.is_printing = lambda printing=printing: printing
+                rig.conn.device_info = {'firmware': 'V1.1.31'}
+                rig.module._handle_connected(rig.unit, False)
+                rig.insert()
+                self.assertRecordKept(rig)
+
+    def test_an_unread_insert_leaves_one_console_line(self):
+        for case in ('no tag', 'dead feed', 'reader lost', 'reader busy', 'not ready',
+                     'mid-print'):
+            with self.subTest(case=case):
+                rig = self.mid_print() if case == 'mid-print' else self.rig()
+                if case == 'dead feed':
+                    rig.conn.feed_faults = {1: 'dead'}
+                elif case == 'reader lost':
+                    rig.lose_reader_at(200.0)
+                elif case == 'reader busy':
+                    rig.module._busy.add((rig.unit.name, 0))
+                elif case == 'not ready':
+                    rig.unit._wait_for_ace_ready = lambda *a, **kw: False
+                rig.insert()
+                self.assertUnknownSpool(rig)
+                lines = rig.console()
+                self.assertEqual(len(lines), 1, lines)
+                self.assertEqual('no tag found' in lines[0], case == 'no tag', lines)
+                self.assertEqual('could not be read' in lines[0], case != 'no tag', lines)
+
+
+class UnreadTagWithCachedRecordTests(UnreadTagTests):
+    """The same with AFC writing the ACE's cached record on the lane, as on a
+    unit whose switch something else turned back on: the module's own guards have
+    to hold without it."""
+    cached = True
+    # What only the switch can give
+    test_t9_a_restart_leaves_an_unknown_spool_as_it_was = None
+    test_t9_a_restart_leaves_a_known_spool_as_it_was = None
+    test_an_insert_does_not_ask_the_ace_for_its_record = None
+    test_a_tag_spoolman_does_not_know_does_not_show_the_previous_spool = None
+
+
+class WhoReadsTheTagsTests(unittest.TestCase):
+    """AFC's `_uses_firmware_rfid` is off exactly while this module reads the
+    unit's tags."""
+
+    def test_off_with_the_module_before_the_unit_connects(self):
+        self.assertFalse(Rig().unit._uses_firmware_rfid)
+        self.assertTrue(StagingAce._uses_firmware_rfid, 'other units must not be touched')
+
+    def test_left_alone_when_the_module_reads_nothing_by_itself(self):
+        self.assertTrue(Rig(stage_read=False, read_on_insert=False).unit._uses_firmware_rfid)
+        self.assertFalse(Rig(stage_read=False).unit._uses_firmware_rfid)
+
+    def test_left_alone_with_the_factory_identify_on(self):
+        rig = Rig()
+        rig.unit._uses_firmware_rfid = True
+        rig.unit.skip_factory_autostage = False
+        rig.module._handle_ready()
+        rig.module._handle_connected(rig.unit, False)
+        self.assertTrue(rig.unit._uses_firmware_rfid)
+
+    def test_a_unit_without_register_commands_reads_its_own(self):
+        rig = Rig()
+        patched = rig.conn.device_info
+        rig.conn.device_info = {'firmware': 'V1.1.31'}
+        rig.printer_event('afc_ace:connected', rig.unit, False)
+        self.assertTrue(rig.unit._uses_firmware_rfid)
+        # Flashed since
+        rig.conn.device_info = patched
+        rig.printer_event('afc_ace:connected', rig.unit, True)
+        self.assertFalse(rig.unit._uses_firmware_rfid)
+
+    def test_other_kinds_of_unit_are_left_alone(self):
+        rig = Rig()
+        other = types.SimpleNamespace(name='BT', _uses_firmware_rfid=True,
+                                      skip_factory_autostage=True, _ace=None)
+        rig.afc.units['BT'] = other
+        rig.module._handle_ready()
+        self.assertTrue(other._uses_firmware_rfid)
+        rig.module._handle_connected(other, False)
+        self.assertTrue(other._uses_firmware_rfid)
 
 
 if __name__ == '__main__':
