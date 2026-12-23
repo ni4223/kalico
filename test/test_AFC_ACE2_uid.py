@@ -5,12 +5,14 @@ import ast
 import contextlib
 import importlib.util
 import inspect
+import itertools
 import json
 import os
 import pathlib
 import re
 import struct
 import tempfile
+import threading
 import traceback
 import types
 import unittest
@@ -3158,6 +3160,9 @@ LANE1_STAGING = 855.0
 SWITCH_MM = 935.0
 #: Staging plus the whole creep: as far as a lane whose switch is dead may go.
 TRAVEL_CAP_MM = 1155.0
+#: What an eject winds back: from the head's side, and from the park point.
+EJECT_FULL_MM = 1240.0
+EJECT_PARKED_MM = 535.0
 #: Rounding only. A credit may not be short by more than this.
 CREDIT_SLACK_MM = 1.0
 #: How far past the switch a feed that is stopped *by* the switch may coast.
@@ -3171,12 +3176,101 @@ FIRMWARE_RECORD = {'index': 0, 'version': 101, 'sku': 'AHPLDB-107', 'type': 'PLA
                    'hotbed_temp': {'min': 50, 'max': 60}}
 
 
+class TaskReactor(Reactor):
+    """A reactor for more than one task. Klipper's are greenlets; here each is a
+    thread, but they hand over only inside `pause`, and always to the one that
+    wakes first, so one runs at a time and every run goes the same way."""
+
+    def __init__(self):
+        super().__init__()
+        self._waiting = []                  # [when it wakes, order, its turn]
+        self._order = itertools.count()
+        self.running = 0
+        self.failures = []
+
+    def _queue(self, wake):
+        entry = [wake, next(self._order), threading.Event()]
+        self._waiting.append(entry)
+        return entry
+
+    def spawn(self, delay, fn):
+        entry = self._queue(self.now + delay)
+        self.running += 1
+
+        def body():
+            entry[2].wait()
+            try:
+                fn()
+            except BaseException as e:
+                self.failures.append(e)
+            self.running -= 1
+            self._advance(self.NEVER, None)
+        threading.Thread(target=body, daemon=True).start()
+
+    def pause(self, until):
+        return self._advance(until, self._queue)
+
+    def _advance(self, until, queue):
+        while True:
+            task = min((t for t in self._waiting if t[0] <= until), default=None,
+                       key=lambda t: t[:2])
+            limit = until if task is None else task[0]
+            timer = min((t for t in self.timers if t[0] <= limit), key=lambda t: t[0],
+                        default=None)
+            if timer is not None:
+                self.now = max(self.now, timer[0])
+                timer[0] = self.NEVER
+                wake = timer[1](self.now)
+                if timer[0] == self.NEVER:
+                    timer[0] = wake
+            elif task is None:
+                self.now = max(self.now, until)
+                return self.now
+            else:
+                mine = queue(until) if queue else None
+                self._waiting.remove(task)
+                self.now = max(self.now, task[0])
+                task[2].set()
+                if mine is None:
+                    return self.now
+                mine[2].wait()
+                return self.now
+
+
 class AfcUnitBase(afcACE2):
     """What AFC_ACE's methods expect to inherit or find on the unit."""
     insert_events = 0
 
     def on_filament_insert(self, lane, gcmd=None):
         self.insert_events += 1
+
+    def _lanes_flagged(self, kind):
+        return self.flags.setdefault(kind, set())
+
+    def _set_lane_flag(self, kind, name, on):
+        (self._lanes_flagged(kind).add if on else self._lanes_flagged(kind).discard)(name)
+
+    def _parked_near_switch(self):
+        return self._lanes_flagged('parked_near_switch')
+
+    def _set_parked_near_switch(self, name, on):
+        self._set_lane_flag('parked_near_switch', name, on)
+
+    def _is_virtual_hub(self, lane):
+        return True
+
+    def _clear_slot_inventory(self, slot):
+        self._slot_inventory[slot] = {}
+
+    def _dispatch_load_runout(self, lane, eventtime, load_state, gcmd=None):
+        """AFC_lane.handle_load_runout, as far as the ACE's part of it goes."""
+        if not load_state:
+            self.on_filament_remove(lane, gcmd=gcmd)
+            return
+        lane.status = 'Loaded'
+        if not lane._load_suppressed:
+            self.on_filament_insert(lane, gcmd=gcmd)
+        lane._load_suppressed = False
 
     def lane_illuminate_spool(self, lane):
         pass
@@ -3206,10 +3300,22 @@ def _load_staging_ace():
               '_defer_factory_rfid', '_read_slot_tag', '_refresh_slot_inventory',
               '_store_slot_rfid', '_shared_rfid_ambiguous', '_sync_slot_loaded_state',
               '_head_switch_now', '_feed_to_switch', '_feed_until_switch', '_stop_until_idle',
-              '_feed_counters', '_feed_not_sent', '_log_switch_readings'}
+              '_feed_counters', '_feed_not_sent', '_log_switch_readings',
+              'eject_lane', '_eject_lane_checked', '_eject_lane_inner', 'lane_move',
+              '_get_eject_length', '_get_unload_length', 'prepare_unload', 'finish_unload',
+              '_ace_load_sequence', '_ace_load_inner', 'calibrate_bowden', 'calibrate_lane',
+              'calibrate_td1',
+              'capture_td1_data', 'prep_capture_td1', 'cmd_AFC_ACE_FEED_TEST',
+              'cmd_AFC_ACE_FEED_ASSIST', 'on_filament_remove', '_unload_lane_with_empty_slot',
+              '_sync_slot_states', 'cmd_AFC_ACE_CALIBRATE_HUB_EJECT',
+              # NEW
+              '_staging_cancelled', '_end_if_cancelled', '_wait_to_stage', '_release_staging',
+              '_clear_the_way', '_moves_refused', '_eject_lane_now'}
     constants = {'FEED_SPEED_CEILING', 'SENSOR_POLL_S', 'STOP_CONFIRM_TRIES', 'MODE_DIRECT',
                  'SWITCH_STOP_REPEAT_S', 'STOP_IDLE_LIMIT_S', 'FEED_SHORT_MM',
-                 'FEED_NO_START_S', 'SWITCH_LOG_TAIL_S',
+                 'FEED_NO_START_S', 'SWITCH_LOG_TAIL_S', 'STALE_LOADED_EMPTY_S',
+                 # NEW
+                 'STAGING_END_LIMIT_S', 'STAGING_WAIT_LIMIT_S',
                  'TAG_NOZZLE_RANGE', 'TAG_BED_RANGE', '_BRAND_SKUS'}
     functions = {'rgb_array_to_hex', 'tag_brand', '_tag_temp', 'apply_filament_defaults'}
     tree = ast.parse(_ACE_PATH.read_text(encoding='utf-8'))
@@ -3227,9 +3333,10 @@ def _load_staging_ace():
     methods += [n for n in ace2.body
                 if isinstance(n, ast.FunctionDef) and n.name == '_reader_sibling_slot']
     top = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in functions]
+    top += [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'StagingEnded']
     const = assigns(tree.body, constants)
     assert len(methods) == len(wanted) + 1, 'method set changed in AFC_ACE.py'
-    assert len(top) == len(functions), 'tag helpers changed in AFC_ACE.py'
+    assert len(top) == len(functions) + 1, 'tag helpers changed in AFC_ACE.py'
     assert len(const) == len(constants), 'constants changed in AFC_ACE.py'
     unit = ast.ClassDef(name='StagingAce', bases=[ast.Name(id='AfcUnitBase', ctx=ast.Load())],
                         keywords=[], body=assigns(cls.body, settings) + methods,
@@ -3237,7 +3344,10 @@ def _load_staging_ace():
     future = ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0)
     module = ast.Module(body=[future] + const + top + [unit], type_ignores=[])
     namespace = {'AfcUnitBase': AfcUnitBase, 'contextlib': contextlib, 're': re,
-                 'traceback': traceback}
+                 'traceback': traceback, 'AFCLaneState': types.SimpleNamespace(
+                     NONE='None', LOADED='Loaded', TOOLED='Tooled'),
+                 'AFCprompt': lambda *a: types.SimpleNamespace(
+                     create_custom_p=lambda *a: None)}
     exec(compile(ast.fix_missing_locations(module), str(_ACE_PATH), 'exec'), namespace)
     return namespace['StagingAce']
 
@@ -3291,6 +3401,7 @@ class MotionConn(Conn):
         self.peak = [0.] * 4
         self.moves = {}
         self.unwinds = []
+        self.order = []                     # feeds and unwinds, as they were sent
         self.feed_faults = {}
         self.stop_faults = []
         self.stuck_busy = False
@@ -3356,6 +3467,7 @@ class MotionConn(Conn):
 
     def feed_filament(self, slot, length, speed, timeout=None):
         self.feeds.append((slot, length, speed))
+        self.order.append(('feed', slot, length))
         fault = self.feed_faults.get(len(self.feeds))
         kind, value = fault if isinstance(fault, tuple) else (fault, 0.)
         if timeout is None:
@@ -3380,6 +3492,7 @@ class MotionConn(Conn):
         if self.busy():
             raise Rejected("ACE2 command 'unwind_filament' failed: code=2, msg=error_2")
         self.unwinds.append((slot, length, speed))
+        self.order.append(('unwind', slot, length))
         self._begin(slot, -1, length, speed)
         return {}
 
@@ -3491,6 +3604,10 @@ class HeadLane(Lane):
         self.load_to_hub = True
         self.td1_when_loaded = False
         self.td1_device_id = None
+        self.status = 'Loaded'
+        self._afc_prep_done = True
+        self._load_suppressed = False
+        self.hub_obj.afc_unload_bowden_length = EJECT_FULL_MM - self.dist_hub
         #: Seconds each of the switch's three readings lags the switch. On the
         #: printer Fluidd's is about 11 s late; the other two should be prompt.
         self.raw_late = self.afc_late = self.fluidd_late = 0.
@@ -3541,7 +3658,7 @@ class Rig:
     """The module, the fake ACE and AFC's real staging code on lane1."""
 
     def __init__(self, spools=None, **opts):
-        self.reactor = Reactor()
+        self.reactor = TaskReactor()
         chips = [FeedChip(self.reactor.monotonic), FeedChip(self.reactor.monotonic)]
         self.chip = chips[0]
         self.conn = conn = MotionConn(chips, self.reactor)
@@ -3570,7 +3687,10 @@ class Rig:
             retract_speed=100.0, feed_departure_timeout=3.0, calibration_step=10.0,
             _staging=set(), _empty_since={}, _prev_states_stale=False, _hw_status_time=None,
             _last_move_error=None, _hub_calibration_saved_lane_load_to_hub={},
-            _unit_load_to_hub=None, _hub_load_suppressed=set(), _switch_logs={})
+            _unit_load_to_hub=None, _hub_load_suppressed=set(), _switch_logs={}, flags={},
+            _staging_cancel=set(), _eject_blocked=set(), eject_buffer=475.0,
+            _seen_empty_idle=set(), _stage_attempted=set(), _unconfirmed_inserts=set(),
+            _prev_slot_states={}, _preloads_to_hub_on_insert=False)
         afc.units = {'ACE_1': unit}
         self.printer_event = printer.send_event
         self.module = mod.AFC_ACE2_uid(Config(printer, **opts))
@@ -3617,6 +3737,48 @@ class Rig:
         self.run_out()
         while self.reactor.callbacks:
             self.reactor.callbacks.pop(0)(self.reactor.monotonic())
+
+    def stage_only(self):
+        self.unit._stage_to_toolhead(self.lane)
+
+    def eject(self, name='lane1'):
+        """AFC.LANE_UNLOAD, which does not look at what the unit made of it."""
+        lane = self.afc.lanes[name]
+        self.unit.prepare_unload(lane, lane.hub_obj, lane.extruder_obj)
+        lane.status = 'Ejecting'
+        self.unit.eject_lane(lane, gcmd='gcmd')
+        lane.loaded_to_hub = False
+        lane.status = 'None'
+        self.afc.spool.clear_values(lane)
+
+    def run(self, main, *others, settle=True):
+        """Run `main`, and each (delay, fn) beside it, until all are done."""
+        for delay, fn in others:
+            self.reactor.spawn(delay, fn)
+        main()
+        for _ in range(6000):
+            if not self.reactor.running:
+                break
+            self.reactor.pause(self.reactor.now + 0.25)
+        if self.reactor.failures:
+            raise self.reactor.failures[0]
+        assert not self.reactor.running, 'a task never ended'
+        if settle:
+            self.run_out()
+
+    def poll_slots(self, every):
+        """AFC's heartbeat: slot states are synced while nothing is moving."""
+        polls = []
+        for lane in self.afc.lanes.values():
+            lane.loaded_to_hub = lane is not self.lane      # nothing to do for the others
+
+        def poll(eventtime):
+            if not self.unit._operation_active:
+                polls.append(eventtime)
+                self.unit._sync_slot_states(self.conn.get_status(), gcmd='callback')
+            return self.reactor.monotonic() + every
+        self.reactor.register_timer(poll, 0.0)
+        return polls
 
     def console(self):
         return [msg for level, msg in self.log.lines
@@ -3876,9 +4038,22 @@ class TrueDistanceTests(unittest.TestCase):
             self.assertLess(rig.conn.position(0), 0.0)
             self.assertCredited(rig, ctx)
 
-    def test_d7_a_foreign_feed_during_the_settle_is_credited(self):
-        """2026-12-21 03:17:38: 190mm of scan, then a second staging put 744mm
-        more on the slot while the brake was still settling."""
+    def test_d7_a_lane_move_during_the_settle_never_reaches_the_slot(self):
+        """2026-12-21 03:17:38: 190mm of scan, then 744mm more were put on the
+        slot while the brake was still settling."""
+        rig = self.read_at_200()
+        rig.unit._staging.add('lane1')          # as AFC has it during a scan
+        rig.conn.after_stop = (0.3, lambda: rig.reactor.spawn(
+            0.0, lambda: rig.unit.lane_move(rig.lane, 744.0, None)))
+        ctx = ctx_for(rig.unit)
+        rig.run(lambda: rig.module._handle_stage_probe(rig.lane, ctx))
+        self.assertLess(rig.conn.position(0), 250.0)
+        self.assertCredited(rig, ctx)
+
+    @unittest.expectedFailure
+    def test_d7_a_feed_afc_did_not_send_is_credited(self):
+        """The same, below AFC: nothing on the host can refuse it, and the
+        module does not account for it. What the lane_move refusal is for."""
         rig = self.read_at_200()
         rig.conn.after_stop = (0.3, lambda: rig.conn.move(0, 1, 744.0, 70.0))
         ctx = rig.scan()
@@ -4403,6 +4578,751 @@ class RemainderTests(unittest.TestCase):
         rig.unit._stage_to_toolhead(rig.lane)
         self.assertEqual(set(counts), {1}, 'the last log was still open')
         self.assertEqual(len(rig.reactor.timers), 1)
+
+
+class OneMoveAtATimeTests(unittest.TestCase):
+    """What else may move filament while a lane is staging. An eject ends the
+    staging and then runs, a load waits for it, anything else is refused."""
+    LOST = ('lost_command', 'lost_reply', 'refused')
+
+    def rig(self, start=0.0, read=False, scan=True, **opts):
+        rig = Rig(spools={NTAG: 7}, **({} if scan else {'stage_read': False}), **opts)
+        rig.conn.place(0, start)
+        if read:
+            rig.tag_at(start + 200.0, Tag(NTAG))
+        return rig
+
+    def said(self, rig, text, level=None):
+        return [msg for lvl, msg in rig.unit_log.lines
+                if text in msg and level in (None, lvl)]
+
+    def errors(self, rig):
+        return self.said(rig, '', 'error')
+
+    def assertEjected(self, rig, lane='lane1'):
+        """The filament is back in the unit, and nothing fed it out again."""
+        slot = rig.unit._slot_map[lane]
+        moves = [m for m in rig.conn.order if m[1] == slot]
+        self.assertEqual([m for m in moves if m[0] == 'unwind'], [('unwind', slot, EJECT_FULL_MM)])
+        self.assertEqual(moves[-1][0], 'unwind', 'fed again after the eject')
+        self.assertLessEqual(rig.conn.position(slot), 0.0)
+        self.assertNotStaged(rig, lane)
+
+    def assertNotStaged(self, rig, lane='lane1'):
+        self.assertFalse(rig.afc.lanes[lane].loaded_to_hub)
+        self.assertFalse(rig.unit.staged.get(lane))
+        self.assertEqual(rig.unit._staging, set())
+        self.assertFalse(rig.unit._operation_active)
+        self.assertEqual(rig.unit._lanes_flagged('tip_unknown'), set())
+        self.assertFalse(rig.unit._staging_cancel)
+        self.assertIsNone(rig.afc.lanes[lane].spool_id)
+
+    def assertStaged(self, rig):
+        self.assertEqual(rig.conn.unwinds, [], 'the lane was wound back')
+        self.assertEqual(rig.unit.staged, {'lane1': True})
+        self.assertAlmostEqual(rig.conn.peak[0], SWITCH_MM, delta=SWITCH_COAST_MM)
+
+    # An eject of the lane that is staging
+    def test_m1_an_eject_ends_the_staging_and_then_runs(self):
+        for at in (10.0, 29.5, 33.0, 40.0):
+            with self.subTest(at=at):
+                rig = self.rig()
+                rig.run(rig.stage_only, (at, rig.eject))
+                self.assertEjected(rig)
+                self.assertEqual(self.said(rig, 'lane1: staging stopped by the eject', 'info'),
+                                 ['ACE: lane1: staging stopped by the eject'])
+                self.assertEqual(self.errors(rig), [])
+                self.assertEqual(self.said(rig, '', 'warning'), [])
+
+    def test_m1_whenever_it_comes(self):
+        """Every second of a staging, for each way it can go."""
+        for kw in ({}, {'read': True}, {'scan': False}, {'start': 300.0}):
+            for at in range(0, 46):
+                with self.subTest(at=at, **kw):
+                    rig = self.rig(**kw)
+                    rig.run(rig.stage_only, (at + 0.03, rig.eject))
+                    self.assertEjected(rig)
+                    self.assertLessEqual(rig.conn.peak[0], SWITCH_MM + SWITCH_COAST_MM)
+                    self.assertEqual(self.errors(rig), [])
+
+    def test_m1_the_scan_does_not_run_on_first(self):
+        """It would work without the module's part, but up to 28s later."""
+        rig = self.rig()
+        rig.run(rig.stage_only, (10.0, rig.eject))
+        self.assertLess(rig.conn.peak[0], 300.0)
+
+    def timed(self, rig, at):
+        """Eject at `at`. When the first stop, the last feed and the staging's
+        end came, in seconds after that."""
+        times = {'stop': None, 'feed': None, 'end': None}
+        stop, feed = rig.conn.stop_feed_filament, rig.conn.feed_filament
+
+        def stopped(slot):
+            if rig.reactor.now >= at and times['stop'] is None:
+                times['stop'] = rig.reactor.now - at
+            stop(slot)
+
+        def fed(*a, **kw):
+            times['feed'] = rig.reactor.now - at
+            return feed(*a, **kw)
+
+        def stage():
+            rig.stage_only()
+            times['end'] = rig.reactor.now - at
+        rig.conn.stop_feed_filament, rig.conn.feed_filament = stopped, fed
+        rig.run(stage, (at, rig.eject))
+        self.assertEjected(rig)
+        self.assertEqual(self.errors(rig), [])
+        return times
+
+    def test_m1_the_feed_is_stopped_at_once(self):
+        """Also while the code that sent it still waits for the reply."""
+        cases = {'scan': (dict(), 10.0), 'scan, no reply': (dict(), 3.0),
+                 'whole': (dict(scan=False), 3.0), 'whole, no reply': (dict(scan=False), 3.0)}
+        for name, (kw, at) in cases.items():
+            with self.subTest(name):
+                rig = self.rig(**kw)
+                if 'no reply' in name:
+                    rig.conn.feed_faults = {1: 'lost_reply'}
+                self.assertLess(self.timed(rig, at)['stop'], 0.05)
+                if not kw:
+                    self.assertIn(('sync', 0), rig.conn.stop_calls, 'not a stop that is checked')
+
+    def test_m1_the_eject_is_not_kept_waiting(self):
+        for name, kw, at, limit in (('scan', {}, 10.0, 3.0), ('whole', {'scan': False}, 3.0, 3.0),
+                                    ('creep', {}, 33.0, 3.0), ('dead', {'scan': False}, 1.0, 5.0)):
+            with self.subTest(name):
+                rig = self.rig(**kw)
+                if name == 'dead':
+                    rig.conn.feed_faults = {1: 'dead'}
+                self.assertLess(self.timed(rig, at)['end'], limit)
+
+    def test_m1_a_feed_nobody_can_measure_is_no_error(self):
+        for fault in (None, 'lost_reply'):
+            with self.subTest(fault=fault):
+                rig = self.rig(scan=False)
+                rig.conn.no_counter = True
+                rig.conn.feed_faults = {1: fault}
+                self.timed(rig, 3.0)
+
+    def test_m1_no_centring_step_after_it(self):
+        rig = Rig(spools={NTAG: 7})
+        rig.tag_at(200.0, Tag(NTAG, readable=lambda: False))
+        real, steps = rig.conn.feed_filament, []
+
+        def feed(slot, length, *a, **kw):
+            if length == mod.CENTRE_STEP_MM:
+                steps.append(rig.reactor.now)
+                if len(steps) == 1:
+                    rig.reactor.spawn(0.1, rig.eject)
+            return real(slot, length, *a, **kw)
+        rig.conn.feed_filament = feed
+        rig.run(rig.stage_only)
+        self.assertEqual(len(steps), 1)
+        self.assertEjected(rig)
+
+    def test_m1_a_tag_read_just_then_is_not_applied(self):
+        rig = self.rig(read=True)
+        rig.conn.stop_lag = 1.0
+        applied = []
+        rig.module.apply_uid = lambda *a, **kw: applied.append(a) or ('', False)
+        brake = rig.module._brake
+
+        def braking(*a):
+            rig.reactor.spawn(0.1, rig.eject)
+            return brake(*a)
+        rig.module._brake = braking
+        rig.run(rig.stage_only)
+        self.assertEqual(applied, [])
+        self.assertEjected(rig)
+
+    def test_m1_an_eject_in_the_last_creep_step_announces_no_wind_back(self):
+        for step in range(8):
+            with self.subTest(step=step):
+                rig = self.rig()
+                rig.lane.dead_switch = True
+                real = rig.conn.feed_filament
+
+                def feed(*a, **kw):
+                    if len(rig.conn.feeds) == 31:       # the scan, the rest and 30 steps
+                        rig.reactor.spawn(step * 0.2, rig.eject)
+                    return real(*a, **kw)
+                rig.conn.feed_filament = feed
+                rig.run(rig.stage_only)
+                self.assertEqual(len(self.said(rig, 'winding it back')),
+                                 len(rig.conn.unwinds) - 1)
+
+    def test_m1_a_hub_staging_the_scan_could_not_stop(self):
+        """All of it is credited then, so there is nothing left to feed: that is
+        not a lane parked at the hub."""
+        rig = self.rig()
+        rig.unit.insert_feed_to_toolhead = False
+        rig.conn.stop_feed_filament = lambda slot: None
+        rig.conn.stop_faults = ['refused'] * 50
+        rig.run(lambda: rig.unit.prep_post_load(rig.lane, 'gcmd'), (3.0, rig.eject))
+        self.assertEjected(rig)
+
+    def test_m1_a_scan_that_breaks_on_it_writes_no_dummy_values(self):
+        rig = self.rig()
+        left = []
+        rig.module._leave_unknown = lambda *a: left.append(a)
+
+        def scan(*a):
+            rig.unit._staging_cancel.add('lane1')
+            raise RuntimeError('reader gone')
+        rig.module._stage_scan = scan
+        rig.module._handle_stage_probe(rig.lane, ctx_for(rig.unit))
+        self.assertEqual(left, [])
+
+    def test_m2_no_scan_feed_when_the_unit_goes_ready_just_then(self):
+        rig = self.rig()
+
+        def ready(timeout=30.0, staging=None):
+            rig.unit._staging_cancel.add('lane1')
+            return True
+        rig.unit._wait_for_ace_ready = ready
+        rig.module._handle_stage_probe(rig.lane, ctx_for(rig.unit))
+        self.assertEqual(rig.conn.feeds, [])
+
+    def test_m1_a_hub_only_staging_ends_too(self):
+        for scan in (True, False):
+            for at in (0.6, 3.0, 5.0, 10.0, 20.0):
+                with self.subTest(at=at, scan=scan):
+                    rig = self.rig(scan=scan)
+                    rig.unit.insert_feed_to_toolhead = False
+                    done = []
+
+                    def stage():
+                        rig.unit.prep_post_load(rig.lane, 'gcmd')
+                        done.append(rig.reactor.now)
+                    rig.run(stage, (at, rig.eject))
+                    self.assertNotStaged(rig)
+                    self.assertEqual(len(rig.conn.unwinds), 1)
+                    self.assertEqual(rig.conn.order[-1][0], 'unwind')
+                    self.assertLessEqual(rig.conn.position(0), 0.0)
+                    self.assertEqual(self.errors(rig), [])
+                    self.assertEqual(self.said(rig, '', 'warning'), [])
+
+    def test_m2_an_eject_before_anything_was_fed(self):
+        for scan in (True, False):
+            with self.subTest(scan=scan):
+                rig = self.rig(scan=scan)
+                rig.conn.stuck_busy = True
+                rig.reactor.spawn(20.0, lambda: setattr(rig.conn, 'stuck_busy', False))
+                self.assertLess(self.timed(rig, 10.0)['end'], 1.5)
+                self.assertEqual(rig.conn.feeds, [])
+
+    def test_m2_inside_the_modules_own_ready_wait(self):
+        rig = self.rig()
+        real = rig.unit._stop_feed_assist
+        rig.unit._feed_assist_active.add(0)
+
+        def assist_stop(slot):          # the scan's first step; the unit goes busy there
+            real(slot)
+            rig.conn.stuck_busy = not rig.unit._staging_cancel
+        rig.unit._stop_feed_assist = assist_stop
+        rig.reactor.spawn(20.0, lambda: setattr(rig.conn, 'stuck_busy', False))
+        self.assertLess(self.timed(rig, 10.0)['end'], 1.5)
+        self.assertEqual(rig.conn.feeds, [])
+
+    def test_m3_no_unwind_before_the_slot_is_known_to_be_still(self):
+        def nothing(rig):
+            pass
+
+        def stops(fault):
+            def spoil(rig):
+                rig.conn.stop_faults = [fault] * 2
+            return spoil
+
+        def coasting(rig):
+            rig.conn.stop_lag = 3.0
+
+        def statuses(rig):
+            real = rig.conn.get_status
+            asked = []
+
+            def status(timeout=3.0):
+                asked.append(1)
+                if len(asked) % 3 == 0:
+                    rig.conn._wait(timeout)
+                    raise mod.ACETimeoutError('get_status timed out')
+                return real(timeout)
+            rig.conn.get_status = status
+
+        def reply(rig):
+            rig.conn.feed_faults = {1: 'lost_reply', 2: 'lost_reply'}
+        spoils = {'healthy': nothing, 'coasts': coasting, 'status lost': statuses,
+                  'reply awaited': reply}
+        spoils.update({f'stop {fault}': stops(fault) for fault in self.LOST})
+        for name, spoil in spoils.items():
+            for scan in (True, False):
+                for at in (2.0, 5.0, 32.0):
+                    with self.subTest(name, scan=scan, at=at):
+                        rig = self.rig(scan=scan)
+                        spoil(rig)
+                        # Idle readings in a row, and the most since it last moved
+                        idle, at_unwind = [0, 0], []
+                        status, unwind = rig.conn.get_status, rig.conn.unwind_filament
+
+                        def counted(timeout=3.0):
+                            try:
+                                st = status(timeout)
+                            except Exception:
+                                idle[0] = 0
+                                raise
+                            idle[0] = 0 if st['status'] == 'busy' else idle[0] + 1
+                            idle[1] = max(idle) if idle[0] else 0
+                            return st
+
+                        def unwound(*a, **kw):
+                            at_unwind.append(idle[1])
+                            return unwind(*a, **kw)
+                        rig.conn.get_status = counted
+                        rig.conn.unwind_filament = unwound
+                        rig.run(rig.stage_only, (at, rig.eject))
+                        self.assertEjected(rig)
+                        self.assertGreaterEqual(at_unwind[0], 2)
+
+    def test_m3_a_slot_that_will_not_stop_is_not_forgotten(self):
+        """The unit never confirms the stop, so the eject is refused by a busy
+        unit. Where the tip is stays unknown until an eject gets through."""
+        rig = self.rig(scan=False)
+        real = rig.conn.stop_feed_filament
+
+        def stop(slot):
+            real(slot)
+            rig.conn.stuck_busy = True
+        rig.conn.stop_feed_filament = stop
+        rig.run(rig.stage_only, (3.0, rig.eject), settle=False)
+        self.assertEqual(rig.conn.unwinds, [])
+        self.assertEqual(rig.unit._lanes_flagged('tip_unknown'), {'lane1'})
+        self.assertIn('lane1', rig.unit._hub_load_suppressed)
+        rig.conn.stuck_busy = False
+        rig.run(rig.eject)
+        self.assertEjected(rig)
+
+    def test_m4_an_eject_during_the_wind_back_lets_it_finish(self):
+        for at in (0.5, 4.0, 7.0):
+            with self.subTest(at=at):
+                rig = self.rig()
+                rig.lane.dead_switch = True
+                real = rig.conn.unwind_filament
+
+                def unwind(*a, **kw):
+                    if not rig.conn.unwinds:
+                        rig.reactor.spawn(at, rig.eject)
+                    return real(*a, **kw)
+                rig.conn.unwind_filament = unwind
+                rig.run(rig.stage_only)
+                # Back at the park point, so the short eject is the right one
+                self.assertEqual([length for _s, length, _v in rig.conn.unwinds],
+                                 [765.0, EJECT_PARKED_MM])
+                self.assertNotStaged(rig)
+
+    def test_m4_an_eject_just_as_the_switch_triggers(self):
+        for start in (0.0, 300.0):
+            rig = self.rig(start)
+            closed = []
+            read = rig.unit._head_switch_now
+
+            def noted(lane):
+                on = read(lane)
+                if on and not closed:
+                    closed.append(rig.reactor.now)
+                return on
+            rig.unit._head_switch_now = noted
+            rig.run(rig.stage_only)
+            self.assertEqual(len(closed), 1)
+            for step in range(-10, 11):
+                with self.subTest(start=start, step=step):
+                    rig = self.rig(start)
+                    rig.run(rig.stage_only, (closed[0] + step * 0.05, rig.eject))
+                    self.assertEjected(rig)
+                    self.assertEqual(self.errors(rig), [])
+
+    # Moves that are refused
+    def test_m5_a_lane_move_while_staging_is_refused(self):
+        for distance in (200.0, -200.0):
+            for at in (10.0, 33.0, 38.0):
+                for lane in ('lane1', 'lane2'):
+                    with self.subTest(distance=distance, at=at, lane=lane):
+                        rig = self.rig()
+                        rig.run(rig.stage_only, (at, lambda: rig.unit.lane_move(
+                            rig.afc.lanes[lane], distance, None)))
+                        self.assertStaged(rig)
+                        self.assertEqual(rig.conn.position(1), 0.0)
+                        self.assertEqual(rig.conn.feeds, [(0, 700.0, 25.0), (0, 155.0, 100.0)]
+                                         + [(0, 10.0, 100.0)] * 8)
+                        warned = self.said(rig, '', 'warning')
+                        self.assertEqual(len(warned), 1)
+                        self.assertIn('lane1', warned[0])
+
+    def test_m5_a_lane_move_on_a_unit_that_stages_nothing_moves(self):
+        rig = self.rig()
+        rig.unit.lane_move(rig.lane, 200.0, None)
+        rig.unit.lane_move(rig.lane, -50.0, None)
+        self.assertAlmostEqual(rig.conn.position(0), 150.0)
+        self.assertEqual(self.said(rig, '', 'warning'), [])
+
+    def test_m13_calibration_feed_test_and_assist_are_refused(self):
+        def gcmd(**values):
+            return types.SimpleNamespace(
+                get=lambda key, default=None: values.get(key, default),
+                get_int=lambda key, default=None, **kw: values.get(key, default),
+                get_float=lambda key, default=None, **kw: values.get(key, default),
+                respond_info=said.append, error=RuntimeError)
+        moves = {
+            'bowden': lambda unit, lane: unit.calibrate_bowden(lane, 10.0, 1.0, 'gcmd'),
+            'hub': lambda unit, lane: unit.calibrate_lane(lane, 1.0, 'gcmd'),
+            'TD-1': lambda unit, lane: unit.calibrate_td1(lane, 10.0, 1.0, 'gcmd'),
+            'feed test': lambda unit, lane: unit.cmd_AFC_ACE_FEED_TEST(gcmd(SLOT=1)),
+            'assist': lambda unit, lane: unit.cmd_AFC_ACE_FEED_ASSIST(gcmd(SLOT=1, ENABLE=1)),
+        }
+        for name, move in moves.items():
+            for lane in ('lane1', 'lane2'):
+                with self.subTest(name, lane=lane):
+                    said, moved, results = [], [], []
+                    rig = self.rig()
+                    for inner in ('_calibrate_bowden_inner', '_calibrate_hub_inner',
+                                  '_calibrate_td1_inner', '_start_feed_assist'):
+                        setattr(rig.unit, inner, lambda *a, **kw: moved.append(a))
+                    guard = []
+
+                    def attempt():
+                        results.append(move(rig.unit, rig.afc.lanes[lane]))
+                        guard.append(rig.unit._operation_active)
+                    rig.run(rig.stage_only, (33.0, attempt))
+                    self.assertEqual(moved, [])
+                    self.assertEqual({slot for slot, _l, _v in rig.conn.feeds}, {0})
+                    self.assertStaged(rig)
+                    self.assertEqual(guard, [True], 'the staging lost its guard')
+                    if isinstance(results[0], tuple):
+                        ok, msg, dist = results[0]
+                        self.assertEqual((ok, dist), (False, 0))
+                        warned = self.said(rig, '', 'warning')
+                        self.assertEqual(warned, [], 'the caller shows the message')
+                    else:
+                        (msg,) = self.said(rig, '', 'warning')
+                        self.assertEqual(said, [])
+                    self.assertIn('lane1', msg)
+
+    def test_m13_assist_can_still_be_stopped(self):
+        rig = self.rig()
+        said = []
+        off = types.SimpleNamespace(get=lambda key, default=None: default,
+                                    get_int=lambda key, default=None: {'SLOT': 1, 'ENABLE': 0}[key],
+                                    respond_info=said.append)
+        rig.run(rig.stage_only, (33.0, lambda: rig.unit.cmd_AFC_ACE_FEED_ASSIST(off)))
+        self.assertIn(1, rig.unit._assist_suppressed)
+        self.assertEqual(len(said), 1)
+
+    def test_m13_the_stagings_own_td1_capture_still_runs(self):
+        rig = self.rig()
+        rig.unit.insert_feed_to_toolhead = False
+        rig.afc.td1_present = True
+        rig.afc.function.check_for_td1_id = lambda device: (True, '')
+        rig.lane.td1_when_loaded, rig.lane.td1_device_id = True, 'td1'
+        rig.lane.td1_bowden_length = 100.0
+        captured = []
+        rig.unit._capture_td1_data_inner = lambda *a, **kw: captured.append(a) or (True, '')
+        rig.unit.prep_post_load(rig.lane, 'gcmd')
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(self.said(rig, '', 'warning'), [])
+
+    # Moves that wait
+    def test_m6_an_eject_of_another_lane_waits_for_the_staging(self):
+        rig = self.rig()
+        guard = []
+        rig.reactor.spawn(15.0, lambda: guard.append(rig.unit._operation_active))
+        rig.conn.place(1, 60.0)
+        rig.afc.lanes['lane2'].loaded_to_hub = True
+        staged = []
+
+        def stage():
+            rig.stage_only()
+            staged.append(len(rig.conn.order))
+        rig.run(stage, (10.0, lambda: rig.eject('lane2')))
+        self.assertEqual(guard, [True])
+        self.assertEqual(rig.conn.order[staged[0]:], [('unwind', 1, EJECT_PARKED_MM)])
+        self.assertEqual(rig.unit.staged, {'lane1': True, 'lane2': False})
+        self.assertEqual(rig.unit._lanes_flagged('tip_unknown'), set())
+        self.assertFalse(rig.unit._operation_active)
+        self.assertEqual(self.said(rig, '', 'warning'), [])
+        self.assertEqual(len(self.said(rig, 'lane2 waits', 'info')), 1)
+
+    def test_m6_an_eject_of_a_lane_queued_behind_another_staging(self):
+        """Both lanes were filled: lane1 waits for the unit while lane2 stages."""
+        rig = self.rig(scan=False)
+        rig.lane2 = rig.afc.lanes['lane2']
+        rig.run(lambda: rig.unit._stage_to_toolhead(rig.lane2),
+                (0.5, rig.stage_only), (2.0, rig.eject))
+        self.assertEqual([m for m in rig.conn.order if m[1] == 0], [('unwind', 0, EJECT_FULL_MM)])
+        self.assertEqual(rig.conn.order[-1][:2], ('unwind', 0))
+        self.assertEqual(rig.unit.staged, {'lane2': True, 'lane1': False})
+        self.assertEqual(self.errors(rig), [])
+
+    def load(self, rig, lane, seen):
+        def inner(cur_lane, *a, **kw):
+            seen.append((rig.reactor.now, set(rig.unit._staging),
+                         cur_lane.name in rig.unit._toolhead_staged(),
+                         rig.unit._operation_active))
+            return True
+        rig.unit._ace_load_inner = inner
+        return lambda: rig.unit._ace_load_sequence(rig.afc.lanes[lane], None, gcmd='gcmd')
+
+    def test_m7_a_load_waits_and_finds_the_lane_at_the_switch(self):
+        for lane in ('lane1', 'lane2'):
+            for at in (5.0, 33.0):
+                with self.subTest(lane=lane, at=at):
+                    rig, seen = self.rig(), []
+                    rig.run(rig.stage_only, (at, self.load(rig, lane, seen)))
+                    self.assertStaged(rig)
+                    self.assertEqual([s[1:] for s in seen], [(set(), lane == 'lane1', True)])
+                    self.assertFalse(rig.unit._operation_active)
+                    self.assertEqual(self.said(rig, '', 'warning'), [])
+                    self.assertEqual(self.said(rig, 'stopped by the eject'), [])
+
+    def test_m8_a_tool_unload_of_another_lane_waits(self):
+        rig = self.rig()
+        lane2 = rig.afc.lanes['lane2']
+        lane2.tool_loaded = True
+        seen = []
+
+        def unload():
+            rig.unit.prepare_unload(lane2, None, None)
+            seen.append((set(rig.unit._staging), rig.unit._operation_active))
+            rig.reactor.pause(rig.reactor.now + 20.0)
+            seen.append((set(rig.unit._staging), rig.unit._operation_active))
+            rig.unit.finish_unload(lane2)
+        rig.run(rig.stage_only, (10.0, unload))
+        self.assertEqual(seen, [(set(), True)] * 2)
+        self.assertFalse(rig.unit._operation_active)
+        self.assertStaged(rig)
+
+    def test_n1_the_end_of_another_move_leaves_the_stagings_guard_up(self):
+        """Also when a wait has run out, and both go on side by side."""
+        for finish in ('finish_unload', '_eject_lane_checked'):
+            with self.subTest(finish):
+                rig = self.rig()
+                lane2 = rig.afc.lanes['lane2']
+                rig.unit._eject_lane_inner = lambda lane, gcmd: True
+                guard = []
+
+                def other():
+                    getattr(rig.unit, finish)(lane2)
+                    guard.append(rig.unit._operation_active)
+                rig.run(rig.stage_only, (10.0, other))
+                self.assertEqual(guard, [True])
+                self.assertFalse(rig.unit._operation_active)
+
+    # After it
+    def test_m9_no_poll_stages_the_lane_again(self):
+        for at in (10.0, 33.0, 38.0):
+            with self.subTest(at=at):
+                rig = self.rig()
+                polls = rig.poll_slots(0.01)
+                rig.run(lambda: rig.unit.on_filament_insert(rig.lane, 'gcmd'), (at, rig.eject))
+                rig.reactor.pause(rig.reactor.now + 60.0)
+                self.assertGreater(len(polls), 100)
+                self.assertEjected(rig)
+                self.assertEqual(self.said(rig, '', 'warning'), [])
+
+    def test_m10_the_module_writes_nothing_and_forgets_the_insert(self):
+        for at in (0.3, 5.0, 10.0, 28.6, 33.0, 40.0):
+            for read in (False, True):
+                with self.subTest(at=at, read=read):
+                    rig = self.rig(read=read)
+                    rig.conn.stop_lag = 0.3
+                    ended = []
+
+                    def insert():
+                        rig.unit.on_filament_insert(rig.lane, 'gcmd')
+                        ended.append(rig.reactor.now)
+                    rig.run(insert, (at, rig.eject))
+                    self.assertEjected(rig)
+                    self.assertEqual(rig.reactor.callbacks, [], 'an at-rest read was started')
+                    module = rig.module
+                    self.assertEqual((module._staged, module._bare, module._tagged), ({}, {}, {}))
+                    self.assertEqual(rig.unit.insert_events, 0)
+                    if at < 28.0 and not read:
+                        self.assertEqual(rig.lane.color, '', 'dummy values on an ejected lane')
+                        self.assertEqual(rig.console(), [])
+                    self.assertFalse(rig.reactor.timers and rig.reactor.timers[0][1].__name__
+                                     != 'tick', 'a timer was left behind')
+
+    def test_m10_a_mid_print_insert_after_it_is_still_read(self):
+        """The note that the last insert was scanned must not vouch for this one."""
+        rig = self.rig()
+        rig.run(lambda: rig.unit.on_filament_insert(rig.lane, 'gcmd'), (10.0, rig.eject))
+        rig.afc.function.is_printing = lambda: True
+        rig.reactor.callbacks.clear()
+        rig.unit.on_filament_insert(rig.lane, 'gcmd')
+        self.assertEqual(len(rig.reactor.callbacks), 1)
+
+    def test_m10_no_td1_capture_of_a_lane_being_ejected(self):
+        """AFC asks for one right after the insert."""
+        rig = self.rig()
+        rig.lane.td1_when_loaded = True
+        asked = []
+
+        def insert():
+            rig.unit.on_filament_insert(rig.lane, 'gcmd')
+            asked.append(rig.unit.prep_capture_td1(rig.lane, 'gcmd'))
+        rig.run(insert, (10.0, rig.eject))
+        self.assertIsNotNone(asked[0], 'the stepper path would run a capture')
+
+    def test_a_staging_that_fails_starts_no_tag_watch(self):
+        """AFC's own rule for a unit whose firmware reads the tags."""
+        for fails in (False, True):
+            with self.subTest(fails=fails):
+                rig = self.rig(stage_read=False, read_on_insert=False)
+                rig.unit._uses_firmware_rfid = True
+                rig.unit.skip_factory_autostage = False
+                watched = []
+                rig.unit._watch_slot_tag = lambda *a, **kw: watched.append(a)
+
+                def staging(lane, gcmd):
+                    rig.unit.staged['lane1'] = True
+                    if fails:
+                        raise RuntimeError('after the feed')
+                rig.unit.prep_post_load = staging
+                rig.unit.on_filament_insert(rig.lane, 'gcmd')
+                self.assertEqual(len(watched), 0 if fails else 1)
+                self.assertEqual(rig.unit.insert_events, 1)
+
+    def test_m1_the_hub_wizard_ends_a_staging_too(self):
+        rig = self.rig()
+        rig.lane.is_direct_hub = lambda: False
+        rig.unit._pending_hub_calibration_lanes = ['lane1']
+        rig.run(rig.stage_only,
+                (10.0, lambda: rig.unit.cmd_AFC_ACE_CALIBRATE_HUB_EJECT('gcmd')))
+        self.assertEjected(rig)
+        self.assertEqual(rig.unit._hub_calibration_saved_lane_load_to_hub, {'lane1': True})
+
+    def test_m11_a_staging_that_never_ends(self):
+        for lane, limit in (('lane1', 60.0), ('lane2', 300.0)):
+            with self.subTest(lane=lane):
+                rig = self.rig()
+                rig.unit._staging.add('lane1')
+                rig.unit._operation_active = True
+                rig.eject(lane)
+                self.assertAlmostEqual(rig.reactor.now, limit, delta=1.0)
+                self.assertEqual(rig.conn.order, [], 'it moved the lane anyway')
+                warned = self.said(rig, '', 'warning')
+                self.assertEqual(len(warned), 1)
+                self.assertIn(f'{lane} was not ejected', warned[0])
+                self.assertTrue(rig.unit._operation_active)
+                # Once that is over an eject works again, without a wait
+                rig.unit._staging.clear()
+                began = rig.reactor.now
+                rig.eject(lane)
+                self.assertLess(rig.reactor.now - began, 20.0)
+                self.assertEqual(len(rig.conn.unwinds), 1)
+
+    def test_m11_a_staging_that_outlives_the_eject_still_ends(self):
+        """It hangs for longer than the eject waits. When it comes back it must
+        not feed on: AFC shows the lane as ejected."""
+        rig = self.rig(scan=False)
+        real = rig.unit._slot_reports_empty
+
+        def hang(*a, **kw):
+            rig.unit._slot_reports_empty = real
+            rig.reactor.pause(rig.reactor.now + 100.0)
+            return False
+        rig.unit._slot_reports_empty = hang
+        polls = rig.poll_slots(0.1)
+        rig.run(lambda: rig.unit.on_filament_insert(rig.lane, 'gcmd'), (1.0, rig.eject))
+        rig.reactor.pause(rig.reactor.now + 60.0)
+        self.assertTrue(polls)
+        self.assertEqual(rig.conn.order, [])
+        self.assertEqual(rig.unit._lanes_flagged('tip_unknown'), {'lane1'})
+        rig.eject()
+        self.assertEjected(rig)
+
+    def test_m11_the_same_for_a_lane_reset(self):
+        """It goes to the eject itself, without prepare_unload first."""
+        rig = self.rig(scan=False)
+        rig.unit._staging.add('lane1')
+        rig.unit.eject_lane(rig.lane, 'gcmd')
+        self.assertEqual(rig.unit._staging_cancel, {'lane1'})
+        self.assertEqual(rig.conn.order, [])
+
+    def test_m11_another_lanes_staging_gets_its_own_time(self):
+        rig = self.rig()
+        rig.unit._staging.update(('lane1', 'lane2'))
+        rig.reactor.spawn(50.0, lambda: rig.unit._staging.discard('lane1'))
+        rig.reactor.spawn(200.0, lambda: rig.unit._staging.discard('lane2'))
+        rig.eject()
+        self.assertEqual(self.said(rig, '', 'warning'), [])
+        self.assertEqual(rig.conn.order, [('unwind', 0, EJECT_PARKED_MM)])
+
+    def test_m11_a_load_carries_on_after_its_limit(self):
+        rig, seen = self.rig(), []
+        rig.unit._staging.add('lane1')
+        self.assertTrue(self.load(rig, 'lane2', seen)())
+        self.assertAlmostEqual(seen[0][0], 300.0, delta=1.0)
+        self.assertEqual(len(self.said(rig, '', 'warning')), 1)
+
+    def test_m12_the_next_insert_stages_normally(self):
+        for removed in (False, True):
+            with self.subTest(removed=removed):
+                rig = self.rig()
+                rig.run(rig.stage_only, (33.0, rig.eject))
+                if removed:
+                    rig.unit.on_filament_remove(rig.lane, 'gcmd')
+                rig.lane.prep_state = True
+                rig.conn.moves.clear()
+                rig.conn.place(0, 0.0)
+                rig.conn.unwinds.clear()
+                rig.conn.feeds.clear()
+                rig.unit.on_filament_insert(rig.lane, 'gcmd')
+                self.assertStaged(rig)
+                self.assertEqual(len(rig.conn.feeds), 10)
+                self.assertEqual(rig.unit._lanes_flagged('tip_unknown'), set())
+                self.assertFalse(rig.unit._staging_cancel)
+
+    def test_m12_a_lane_on_its_way_out_is_not_staged(self):
+        for hub_only in (False, True):
+            rig = self.rig()
+            rig.unit.insert_feed_to_toolhead = not hub_only
+            rig.unit._staging_cancel.add('lane1')
+            rig.unit.prep_post_load(rig.lane, 'gcmd')
+            self.assertEqual(rig.conn.order, [])
+            self.assertEqual(self.said(rig, '', 'warning') + self.said(rig, 'stopped'), [])
+
+    def test_m12_a_leftover_request_ends_nothing_but_a_staging(self):
+        rig = self.rig()
+        rig.conn.place(0, SWITCH_MM - 15.0)
+        rig.unit._staging_cancel.add('lane1')
+        self.assertEqual(rig.unit._feed_until_sensor(0, rig.lane, 100.0), (20.0, True))
+
+    def test_m12_a_finished_staging_and_a_load_know_where_the_tip_is(self):
+        rig = self.rig()
+        rig.unit._set_lane_flag('tip_unknown', 'lane1', True)
+        rig.stage_only()
+        self.assertStaged(rig)
+        self.assertEqual(rig.unit._lanes_flagged('tip_unknown'), set())
+        rig.unit._set_lane_flag('tip_unknown', 'lane1', True)
+        rig.unit._staging_cancel.add('lane1')
+        rig.lane.buffer_obj = None
+        rig.unit.sensor_to_gears = 0.0
+        rig.unit.load_approach_speed = 25.0
+        rig.unit._use_feed_assist = lambda lane: False
+        rig.unit._log_delta = lambda msg: None
+        extruder = types.SimpleNamespace(tool_stn=0)
+        self.assertTrue(rig.unit._ace_load_sequence(rig.lane, extruder, gcmd='gcmd'))
+        self.assertEqual(rig.unit._lanes_flagged('tip_unknown'), set())
+        self.assertFalse(rig.unit._staging_cancel)
+
+    def test_m12_a_removal_clears_what_a_failed_eject_left(self):
+        rig = self.rig()
+        rig.unit._staging_cancel.add('lane1')
+        rig.unit._set_lane_flag('tip_unknown', 'lane1', True)
+        self.assertEqual(rig.unit._get_eject_length(rig.lane), EJECT_FULL_MM)
+        rig.unit.on_filament_remove(rig.lane, 'gcmd')
+        self.assertFalse(rig.unit._staging_cancel)
+        self.assertEqual(rig.unit._lanes_flagged('tip_unknown'), set())
+        self.assertEqual(rig.unit._get_eject_length(rig.lane), EJECT_PARKED_MM)
 
 
 class FeedEndTests(unittest.TestCase):

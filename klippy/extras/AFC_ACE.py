@@ -79,6 +79,10 @@ TAG_NOZZLE_RANGE = (150, 350)
 TAG_BED_RANGE = (0, 130)
 
 
+class StagingEnded(Exception):
+    """An eject ended this staging. Not an error, and not to be retried."""
+
+
 def rgb_array_to_hex(rgb: Any) -> str:
     """
     Tag colour [r, g, b] as AFC's '#rrggbb'.
@@ -187,6 +191,10 @@ FEED_SHORT_MM = 50.0
 FEED_NO_START_S = 8.0
 # Seconds the head switch's readings are still logged for after a staging.
 SWITCH_LOG_TAIL_S = 15.0
+# Seconds an eject waits for the staging it ended to stop, and any other move for
+# a staging to finish: 90 for the unit to go ready, the scan, creep and wind-back.
+STAGING_END_LIMIT_S = 60.0
+STAGING_WAIT_LIMIT_S = 300.0
 # Times a long load feed that ends in feed_error is resent for what it has left.
 LOAD_FEED_ERROR_RESENDS = 2
 # Seconds a Loaded lane's slot must read empty on every settled poll before the
@@ -511,6 +519,10 @@ class afcACE(afcUnit):
         self._stage_attempted: set[str] = set()
         # Lanes with a staging feed in progress (_claim_staging)
         self._staging: set[str] = set()
+        # Lanes whose staging an eject has asked to stop (_clear_the_way), and
+        # lanes whose eject gave up waiting for a staging
+        self._staging_cancel: set[str] = set()
+        self._eject_blocked: set[str] = set()
         # Per lane, what ends the log of its head switch's readings
         self._switch_logs: Dict[str, Callable[[], None]] = {}
         # Lanes whose insert was dispatched but whose slot has not yet read 'ready'
@@ -1505,13 +1517,15 @@ class afcACE(afcUnit):
         toolhead, retract the full path (dist_hub + bowden). When it's only
         staged at the hub, the filament just spans the lane->hub gap, so retract
         dist_hub + eject_buffer (config, default 475mm) to clear the hub and
-        pull it into the unit.
+        pull it into the unit. A lane whose staging was ended part-way can have
+        its tip anywhere, so it gets the full path too.
 
         :param cur_lane: Lane to compute the eject distance for.
         :return float: Full unload length when tool-loaded, else
             dist_hub + eject_buffer.
         """
         if (cur_lane.tool_loaded
+            or cur_lane.name in self._lanes_flagged("tip_unknown")
             or cur_lane.name in self._toolhead_staged()
             or cur_lane.name in self._parked_near_switch()):
             return self._get_unload_length(cur_lane)
@@ -1731,6 +1745,14 @@ class afcACE(afcUnit):
                 and lane.name in self._toolhead_staged()):
                 self._watch_slot_tag(lane, slot, previous_sku=previous_sku,
                                      saw_empty_slot=saw_empty_slot)
+        if lane.name in getattr(self, "_staging_cancel", ()):
+            # On its way out again: nothing may be read or started on it
+            try:
+                self.printer.send_event("afc_ace:insert_cancelled", lane)
+            except Exception as e:
+                self.logger.error("ACE on_filament_insert: insert_cancelled event error for "
+                                  f"{lane.name}: {e}")
+            return
         # The spool has just spun (preload/feed-to-hub swept the tag past the
         # reader). Notify integrations (e.g. ACE2 RFID) so they can read the tag
         # now, while it's freshly positioned. Fire-and-forget; never fatal.
@@ -1843,6 +1865,8 @@ class afcACE(afcUnit):
         self._hub_load_suppressed.discard(lane.name)
         self._set_toolhead_staged(lane.name, False)
         self._set_parked_near_switch(lane.name, False)
+        self._set_lane_flag("tip_unknown", lane.name, False)
+        self._staging_cancel.discard(lane.name)
         self._unconfirmed_inserts.discard(lane.name)
         lane.loaded_to_hub = False
         self._set_hub_state(lane, False)
@@ -1861,6 +1885,9 @@ class afcACE(afcUnit):
         :param gcmd: command context, unused here but accepted for interface parity
         :return tuple: (success, message, distance) from _calibrate_td1_inner.
         """
+        refused = self._moves_refused()
+        if refused:
+            return False, refused, 0
         self._operation_active = True
         try:
             return self._calibrate_td1_inner(cur_lane, dis, tol, gcmd=gcmd)
@@ -1883,6 +1910,8 @@ class afcACE(afcUnit):
         if (cur_lane.td1_when_loaded
             and cur_lane.loaded_to_hub):
             return True, "TD-1 capture handled by prep_post_load"
+        if cur_lane.name in self._staging_cancel:
+            return True, f"{cur_lane.name} is being ejected"
         return None
 
     def capture_td1_data(self, cur_lane: AFCLane, gcmd: AFCGcmd) -> Tuple[bool, str]:
@@ -2127,6 +2156,7 @@ class afcACE(afcUnit):
         fed = max(float(ctx.get("fed") or 0.0), 0.0)
         removed = bool(ctx.get("removed"))
         try:
+            self._end_if_cancelled(lane)
             # Bail out if the spool was pulled back out mid-stage; feeding an empty
             # slot trips the ACE's stuck-spool error.
             if (not removed
@@ -2137,7 +2167,7 @@ class afcACE(afcUnit):
                 # pauses for seconds and can leave the unit "busy", so wait ready.
                 remaining = total - fed
                 if remaining > 0.5:
-                    self._wait_for_ace_ready(timeout=self.prep_ready_timeout)
+                    self._wait_to_stage(lane, self.prep_ready_timeout)
                     if stop_at is not None:
                         removed = not self._feed_to_switch(stop_at, slot, remaining)
                     else:
@@ -2174,7 +2204,7 @@ class afcACE(afcUnit):
                               f"{length:.0f}mm asked for, feeding that")
             if self._slot_reports_empty(slot):
                 return False
-            self._wait_for_ace_ready(timeout=self.prep_ready_timeout)
+            self._wait_to_stage(lane, self.prep_ready_timeout)
             short = self._feed_until_switch(lane, slot, short)
             if short > FEED_SHORT_MM:
                 error_str = f"the ACE fed it {short:.0f}mm too little, twice"
@@ -2183,9 +2213,10 @@ class afcACE(afcUnit):
 
     def _feed_until_switch(self, lane: AFCLane, slot: int, length: float) -> float:
         """
-        One feed that ends at the head's switch or after `length`. A timer reads
-        the switch and stops the feed, since the reply to the feed command can
-        take longer to arrive, or to be given up on, than the filament takes.
+        One feed that ends at the head's switch or after `length`, or when an
+        eject ends the staging. A timer watches for both and stops the feed, since
+        the reply to the feed command can take longer to arrive, or to be given
+        up on, than the filament takes.
 
         :param lane: Lane whose head switch ends the feed.
         :param slot: Its ACE slot.
@@ -2205,7 +2236,8 @@ class afcACE(afcUnit):
             nonlocal at_switch, failed, next_stop
             try:
                 at_switch = at_switch or self._head_switch_now(lane)
-                if at_switch and eventtime >= next_stop:
+                if ((at_switch or self._staging_cancelled(lane))
+                    and eventtime >= next_stop):
                     next_stop = eventtime + SWITCH_STOP_REPEAT_S
                     self._ace.stop_feed_filament(slot)
             except Exception as e:
@@ -2226,7 +2258,7 @@ class afcACE(afcUnit):
                     raise
                 lost = e                    # the unit may have it and be feeding
                 self.logger.debug(f"ACE: no answer to {lane.name}'s feed: {e}")
-            while not at_switch:
+            while not (at_switch or self._staging_cancelled(lane)):
                 ended = self._wait_for_feed_complete(slot, length, self.feed_speed)
                 after = self._feed_counters(slot) if before else None
                 # The counter keeps the last move's value until the next one
@@ -2238,13 +2270,14 @@ class afcACE(afcUnit):
                     break
                 # It may still start. The wait returns at once without a connection
                 reactor.pause(reactor.monotonic() + 0.2)
-            if ((at_switch or lost is not None or not ended)
+            if ((at_switch or lost is not None or not ended or self._staging_cancelled(lane))
                     and not self._stop_until_idle(slot)):
                 error_str = "the ACE did not confirm that the feed stopped"
                 raise RuntimeError(error_str)
             after = self._feed_counters(slot) if before and not at_switch else None
             if at_switch:
                 return 0.0
+            self._end_if_cancelled(lane)
         finally:
             reactor.unregister_timer(timer)
         if after is not None:
@@ -2476,7 +2509,7 @@ class afcACE(afcUnit):
         """
         Lane names carrying a persisted flag, read from disk on first use.
 
-        :param kind: Flag name (staged_at_toolhead, parked_near_switch).
+        :param kind: Flag name (staged_at_toolhead, parked_near_switch, tip_unknown).
         :return Set[str]: Lane names.
         """
         if kind not in self._lane_flags:
@@ -2611,8 +2644,12 @@ class afcACE(afcUnit):
 
         :param lane: Lane about to be staged.
         :return bool: True if the lane is now claimed, False if it is already
-                      staging and the caller must return without feeding.
+                      staging or being ejected, and the caller must return
+                      without feeding.
         """
+        if lane.name in self._staging_cancel:
+            self.logger.debug(f"ACE: {lane.name} is being ejected, not staging it")
+            return False
         if lane.name in self._staging:
             self.logger.warning(f"ACE: {lane.name} is already staging, not staging it again")
             self.logger.debug(f"ACE: second staging of {lane.name} was called from:",
@@ -2620,6 +2657,86 @@ class afcACE(afcUnit):
             return False
         self._staging.add(lane.name)
         return True
+
+    def _release_staging(self, lane: AFCLane) -> None:
+        """
+        End the lane's claim. If an eject ended the staging before it was done,
+        note that the tip can be anywhere in the tube, and keep the heartbeat
+        from staging the lane again before the eject runs.
+
+        :param lane: Lane whose staging is over, however it ended.
+        """
+        self._staging.discard(lane.name)
+        if lane.loaded_to_hub:
+            self._set_lane_flag("tip_unknown", lane.name, False)
+        elif lane.name in self._staging_cancel:
+            self._hub_load_suppressed.add(lane.name)
+            self._set_lane_flag("tip_unknown", lane.name, True)
+
+    def _staging_cancelled(self, lane: AFCLane) -> bool:
+        """True while the lane is staging and an eject has asked it to stop."""
+        return lane.name in self._staging and lane.name in self._staging_cancel
+
+    def _end_if_cancelled(self, lane: AFCLane) -> None:
+        if self._staging_cancelled(lane):
+            raise StagingEnded(lane.name)
+
+    def _wait_to_stage(self, lane: AFCLane, timeout: float) -> None:
+        """
+        _wait_for_ace_ready before a staging's next move.
+
+        :param lane: Lane being staged.
+        :param timeout: Maximum time in seconds to wait for 'ready'.
+        """
+        self._wait_for_ace_ready(timeout=timeout, staging=lane)
+        self._end_if_cancelled(lane)
+
+    def _clear_the_way(self, lane: AFCLane, eject: bool) -> bool:
+        """
+        Wait until no lane of this unit is staging: the unit moves one slot at a
+        time, and a staging's own account of where its filament is does not
+        survive another move. The staging stops itself, since only the code that
+        sent a feed can stop it and see that it has.
+
+        :param lane: Lane about to be moved.
+        :param eject: The move is an eject, which ends the lane's own staging
+            instead of waiting for it to finish.
+        :return bool: False when a staging was still running at the time limit.
+        """
+        if not self._staging:
+            return True
+        reactor = self.afc.reactor
+        ending = eject and lane.name in self._staging
+        if ending:
+            self._staging_cancel.add(lane.name)
+        else:
+            self.logger.info(f"ACE: {lane.name} waits for {', '.join(sorted(self._staging))} "
+                             "to finish staging")
+        limit = STAGING_END_LIMIT_S if ending else STAGING_WAIT_LIMIT_S
+        deadline = reactor.monotonic() + limit
+        while self._staging:
+            if ending and lane.name not in self._staging:
+                ending = False                  # its own is over, another's is not
+                limit = STAGING_WAIT_LIMIT_S
+                deadline = reactor.monotonic() + limit
+            if reactor.monotonic() >= deadline:
+                self.logger.warning(
+                    f"ACE: {', '.join(sorted(self._staging))} still staging after {limit:.0f}s; "
+                    + (f"{lane.name} was not ejected, even if AFC shows it as empty. "
+                       "Eject it again" if eject else f"going on with {lane.name}"))
+                return False
+            reactor.pause(reactor.monotonic() + 0.1)
+        return True
+
+    def _moves_refused(self) -> str:
+        """
+        :return str: why no lane of this unit may be moved by hand right now, empty
+            when it may.
+        """
+        if not self._staging:
+            return ""
+        return (f"ACE: {', '.join(sorted(self._staging))} is being staged, nothing else on "
+                f"{self.name} can move until that is done. Try again then")
 
     def _stage_to_toolhead(self, lane: AFCLane) -> None:
         """
@@ -2656,7 +2773,7 @@ class afcACE(afcUnit):
             with self._operation():
                 try:
                     # Wait out the unit's own insert cycle, or it rejects the feed
-                    self._wait_for_ace_ready(timeout=self.prep_ready_timeout)
+                    self._wait_to_stage(lane, self.prep_ready_timeout)
                     fast = lane.dist_hub + bowden - approach
                     if self._feed_to_hub_probing(lane, slot, fast, stop_at=lane) is False:
                         lane.loaded_to_hub = False
@@ -2670,14 +2787,18 @@ class afcACE(afcUnit):
                             slot, lane, approach + self.insert_feed_extra,
                             step_size=self.insert_feed_step)
                     if not reached:
+                        self._end_if_cancelled(lane)
                         back = bowden - approach + fed
                         self.logger.warning(
                             f"ACE: {lane.name} did not reach its head switch "
                             f"({fast + fed:.0f}mm fed); winding it back {back:.0f}mm to the "
                             "park point")
-                        self._wait_for_ace_ready()
+                        self._wait_to_stage(lane, 30.0)
                         self._ace.unwind_filament(slot, back, self.retract_speed)
                         self._wait_for_feed_complete(slot, back, self.retract_speed)
+                except StagingEnded:
+                    self.logger.info(f"ACE: {lane.name}: staging stopped by the eject")
+                    return
                 except Exception as e:
                     self.logger.error(f"ACE: feeding {lane.name} to its head switch failed: {e}")
                     return
@@ -2691,7 +2812,7 @@ class afcACE(afcUnit):
                     self.logger.info(f"ACE: {lane.name} fed to its head switch "
                                      f"({fast + fed:.0f}mm), ready to load")
         finally:
-            self._staging.discard(lane.name)
+            self._release_staging(lane)
             staging_ended()
 
     def prep_post_load(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
@@ -2739,7 +2860,7 @@ class afcACE(afcUnit):
                     try:
                         # Wait out the unit's own insert cycle, or it rejects the
                         # staging feed with error_2.
-                        self._wait_for_ace_ready(timeout=self.prep_ready_timeout)
+                        self._wait_to_stage(lane, self.prep_ready_timeout)
                         if self._feed_to_hub_probing(lane, slot, lane.dist_hub) is False:
                             # Spool pulled back out mid-stage, don't mark it staged
                             # and don't retry; reset prep so a fresh insert stages clean.
@@ -2759,6 +2880,9 @@ class afcACE(afcUnit):
                             self.logger.info(f"ACE prep_post_load: capturing TD-1 data for {lane.name}")
                             self.capture_td1_data(lane, gcmd=gcmd)
                         return
+                    except StagingEnded:
+                        self.logger.info(f"ACE: {lane.name}: staging stopped by the eject")
+                        return
                     except Exception as e:
                         if attempt < max_attempts - 1:
                             wait = 5.0 * (attempt + 1)
@@ -2770,7 +2894,7 @@ class afcACE(afcUnit):
                         self.logger.error(f"ACE prep_post_load failed for {lane.name} after "
                                           f"{max_attempts} attempts: {e}")
         finally:
-            self._staging.discard(lane.name)
+            self._release_staging(lane)
 
     def eject_lane(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
@@ -2803,13 +2927,33 @@ class afcACE(afcUnit):
         finally:
             # prepare_unload set _operation_active for an unload sequence that an
             # eject never runs, so clear it here or slot sync stays stopped.
-            self._operation_active = False
+            self._operation_active = bool(self._staging)
             self._prev_states_stale = True
 
     def _eject_lane_inner(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
         """
         Eject a lane and report whether the retract actually completed. Leaves
         an operation flag held by someone else, such as a staging feed, in place.
+        Ends the lane's own staging first, and waits for another lane's.
+
+        :param lane: Lane to eject/retract back into the unit.
+        :param gcmd: command context the unload LED macros run through
+        :return bool: True when the retract completed or there was nothing to retract.
+        """
+        if lane.name in self._eject_blocked:
+            # prepare_unload has waited for this already, and said so
+            self._eject_blocked.discard(lane.name)
+            return False
+        if not self._clear_the_way(lane, eject=True):
+            return False
+        try:
+            return self._eject_lane_now(lane, gcmd=gcmd)
+        finally:
+            self._staging_cancel.discard(lane.name)
+
+    def _eject_lane_now(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
+        """
+        _eject_lane_inner once no lane is staging.
 
         :param lane: Lane to eject/retract back into the unit.
         :param gcmd: command context the unload LED macros run through
@@ -2841,6 +2985,7 @@ class afcACE(afcUnit):
                     return False
                 self._set_toolhead_staged(lane.name, False)
                 self._set_parked_near_switch(lane.name, False)
+                self._set_lane_flag("tip_unknown", lane.name, False)
                 lane.loaded_to_hub = False
                 self._set_hub_state(lane, False)
                 # Suppress the heartbeat's auto reload-to-hub until the spool
@@ -2865,6 +3010,10 @@ class afcACE(afcUnit):
         if (not self._ace
             or not self._ace.connected):
             self.logger.error("ACE not connected for lane_move")
+            return
+        refused = self._moves_refused()
+        if refused:
+            self.logger.warning(refused)
             return
         had_assist = slot in self._feed_assist_active
         if had_assist:
@@ -3125,13 +3274,13 @@ class afcACE(afcUnit):
 
         while total_fed < max_distance:
             step = min(step_size, max_distance - total_fed)
-            self._wait_for_ace_ready()
+            self._wait_to_stage(cur_lane, 30.0)
             try:
                 self._ace.feed_filament(slot, step, self.feed_speed)
             except Exception as e:
                 self.logger.warning(
                     f"ACE calibration: feed failed at {total_fed:.0f}mm, retrying: {e}")
-                self._wait_for_ace_ready(timeout=15.0)
+                self._wait_to_stage(cur_lane, 15.0)
                 self._ace.feed_filament(slot, step, self.feed_speed)
             self._wait_for_feed_complete(slot, step, self.feed_speed)
             total_fed += step
@@ -3208,6 +3357,9 @@ class afcACE(afcUnit):
         if cur_hub is None:
             return False, "Lane has no hub configured", 0
 
+        refused = self._moves_refused()
+        if refused:
+            return False, refused, 0
         self._operation_active = True
         try:
             return self._calibrate_bowden_inner(cur_lane, cur_hub, slot)
@@ -3370,6 +3522,9 @@ class afcACE(afcUnit):
         :param gcmd: command context, unused here but accepted for interface parity
         :return tuple: (success, message, measured_distance).
         """
+        refused = self._moves_refused()
+        if refused:
+            return False, refused, 0
         self._operation_active = True
         try:
             return self._calibrate_hub_inner(cur_lane)
@@ -3573,6 +3728,7 @@ class afcACE(afcUnit):
         :param gcmd: command context this load is running under, if any.
         :return bool: True on a successful load transport.
         """
+        self._clear_the_way(cur_lane, eject=False)
         self._operation_active = True
         try:
             return self._ace_load_inner(cur_lane, cur_extruder, load_to_gears, gcmd=gcmd)
@@ -3775,6 +3931,8 @@ class afcACE(afcUnit):
 
         cur_lane.loaded_to_hub = True
         self._set_hub_state(cur_lane, True)
+        self._set_lane_flag("tip_unknown", cur_lane.name, False)
+        self._staging_cancel.discard(cur_lane.name)
 
         if (self.sensor_to_gears > 0
                 and not self._push_to_gears(cur_lane, cur_extruder, slot, gcmd=gcmd)):
@@ -3905,6 +4063,12 @@ class afcACE(afcUnit):
         :param cur_hub: Hub object (unused here).
         :param cur_extruder: Extruder object (unused here).
         """
+        # AFC marks the lane as ejecting right after this, so an eject has to end
+        # or wait out a staging here
+        self._eject_blocked.discard(cur_lane.name)
+        eject = not cur_lane.tool_loaded
+        if not self._clear_the_way(cur_lane, eject=eject) and eject:
+            self._eject_blocked.add(cur_lane.name)
         # Suppress the assist watchdog for the whole unload, including quick-pull
         # and tip-forming, or it re-enables assist against the retract.
         self._operation_active = True
@@ -3921,7 +4085,7 @@ class afcACE(afcUnit):
         :param lane: Lane that finished (or aborted) an unload.
         """
         self._stop_feed_assist(self._get_slot(lane.name))
-        self._operation_active = False
+        self._operation_active = bool(self._staging)
         self._prev_states_stale = True
 
     def _ace_unload_sequence(self, cur_lane: AFCLane, cur_extruder: Any, *,
@@ -4300,10 +4464,10 @@ class afcACE(afcUnit):
             # A direct lane has no loaded_to_hub signal to say whether it's
             # already at the gripping point, so it's ejected unconditionally.
             if (lane.is_direct_hub()
-                or lane.loaded_to_hub):
+                or lane.loaded_to_hub
+                or lane.name in self._staging):
                 # _eject_lane_inner, not _eject_lane_checked: checked's finally
-                # unconditionally clears _operation_active, which would drop
-                # another lane's own staging guard on a refused unwind here.
+                # resets _operation_active, which nothing here has set.
                 if not self._eject_lane_inner(lane, gcmd=gcmd):
                     msg = f"Failed to eject {lane_name} for hub calibration."
                     if ejected:
@@ -4922,6 +5086,10 @@ class afcACE(afcUnit):
             or not self._ace.connected):
             gcmd.respond_info("ACE not connected")
             return
+        refused = self._moves_refused()
+        if refused:
+            self.logger.warning(refused)
+            return
         length = gcmd.get_float('LENGTH', 100.0, minval=1.0)
         start = gcmd.get_int('START', 10, minval=1)
         end = gcmd.get_int('END', 250, minval=start)
@@ -5471,6 +5639,10 @@ class afcACE(afcUnit):
             gcmd.respond_info(f"Feed assist {state} on slot {slot}{suppressed}")
             return
         if enable:
+            refused = self._moves_refused()
+            if refused:
+                self.logger.warning(refused)
+                return
             # Stop other assisting slots first; the ACE assists one slot at a time
             # and refuses further starts with error_2.
             for other in list(self._feed_assist_active):
@@ -5797,7 +5969,8 @@ class afcACE(afcUnit):
             and self._use_feed_assist(lane)):
             self.afc.reactor.register_callback(lambda et, n=name: self._reconcile_feed_assist(n))
 
-    def _wait_for_ace_ready(self, timeout: float = 30.0) -> bool:
+    def _wait_for_ace_ready(self, timeout: float = 30.0,
+                            staging: Optional[AFCLane] = None) -> bool:
         """
         Wait for the overall ACE status to be 'ready' before sending commands.
 
@@ -5812,6 +5985,8 @@ class afcACE(afcUnit):
 
         :param timeout: Maximum time in seconds to wait for 'ready' before
             logging a warning and proceeding anyway.
+        :param staging: lane being staged; an eject that ends that staging ends the
+            wait too, with False.
         :return bool: True if the unit reached 'ready', else False.
         """
         if (self._ace is None
@@ -5820,6 +5995,8 @@ class afcACE(afcUnit):
         poll_interval = 0.5
         elapsed = 0.0
         while elapsed < timeout:
+            if staging is not None and self._staging_cancelled(staging):
+                return False
             try:
                 hw_status = self._ace.get_status(timeout=2.0)
                 if isinstance(hw_status, dict):

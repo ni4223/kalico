@@ -21,7 +21,9 @@ import unittest
 from typing import Any
 
 _SOURCE = pathlib.Path(__file__).resolve().parents[1] / 'klippy' / 'extras' / 'AFC_ACE.py'
-_METHOD_NAMES = {'_claim_staging', '_stage_to_toolhead', 'prep_post_load', '_operation'}
+_METHOD_NAMES = {'_claim_staging', '_stage_to_toolhead', 'prep_post_load', '_operation',
+                 '_release_staging', '_staging_cancelled', '_end_if_cancelled',
+                 '_wait_to_stage'}
 
 
 def _load():
@@ -32,12 +34,14 @@ def _load():
     methods = [node for node in ace_cls.body
                if isinstance(node, ast.FunctionDef) and node.name in _METHOD_NAMES]
     assert len(methods) == len(_METHOD_NAMES), 'method set changed in AFC_ACE.py'
+    ended = [node for node in tree.body
+             if isinstance(node, ast.ClassDef) and node.name == 'StagingEnded']
     dummy = ast.ClassDef(name='StageACE', bases=[], keywords=[], body=methods,
                          decorator_list=[])
     module = ast.Module(body=[ast.ImportFrom(module='__future__',
                                              names=[ast.alias(name='annotations')],
                                              level=0),
-                              dummy],
+                              *ended, dummy],
                         type_ignores=[])
     namespace = {'Any': Any, 'AFCLane': Any, 'AFCGcmd': Any,
                  'contextlib': contextlib, 'traceback': traceback}
@@ -142,6 +146,9 @@ def make_unit(*lanes, insert_feed_to_toolhead=True):
     unit._slot_map = {lane.name: i for i, lane in enumerate(lanes)}
     unit._get_slot = lambda name: unit._slot_map[name]
     unit._staging = set()
+    unit._staging_cancel = set()
+    unit._hub_load_suppressed = set()
+    unit._set_lane_flag = lambda kind, name, on: None
     unit._operation_active = False
     unit._empty_since = {}
     unit._prev_states_stale = False
@@ -169,7 +176,7 @@ def make_unit(*lanes, insert_feed_to_toolhead=True):
         if hook is not None:
             hook()
 
-    def wait_for_ace_ready(timeout=None):
+    def wait_for_ace_ready(timeout=None, staging=None):
         unit.calls.append(('ready_wait',))
         yield_at('ready_wait')
 

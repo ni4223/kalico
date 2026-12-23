@@ -90,14 +90,13 @@
 #
 # 2. A move on the slot that is not ours, while the scan runs or brakes, can
 #    still make the credit too small: the time ceiling only covers our own feed.
-#    A `LANE_MOVE` during a staging does it. An eject during a staging pulls the
-#    filament back out from under a credit that stays. Both need AFC_ACE.py to
-#    refuse other moves on a lane that is staging.
+#    AFC_ACE.py therefore refuses other moves on a unit that is staging, and an
+#    eject ends the staging before it winds anything back. What is left is a move
+#    AFC does not know about, such as a raw `AFC_ACE_CMD`.
 # 3. A spool swapped while the printer is off is not noticed: the lane comes
 #    back with what AFC saved for it, until the spool is inserted again.
-# 4. AFC feeds what is left after the scan without watching the head switch. The
-#    scan stops there, the rest of the staging does not, so a lane staged again
-#    from an unknown position can still overrun it. Also AFC_ACE.py's.
+# 4. A lane staged again from an unknown position is stopped by its head switch
+#    and by nothing else. With a switch that is dead as well, it can overrun.
 # 5. Two tags answering at once is detected and never resolved. The lane becomes
 #    an unknown spool; a genuinely shared field is unreadable.
 # 6. A spool set by hand counts only from when the read starts. One set while AFC
@@ -788,7 +787,8 @@ class FeedWatch:
     running tells them apart.
 
     The second reads the head switch and stops the feed itself, whatever the code
-    that sent the feed is waiting for.
+    that sent the feed is waiting for. It does the same when an eject ends the
+    staging.
     """
     def __init__(self, module: Any, unit: Any, conn: Any, slot: int, lane: Any,
                  length: float, speed: float) -> None:
@@ -835,12 +835,13 @@ class FeedWatch:
     def _switch_timer(self, eventtime: float) -> float:
         if not self._open:
             return self.reactor.NEVER
-        if self.check_switch() and self.stop_at_switch and eventtime >= self._stop_at:
+        wanted = self.check_switch() or self.m._cancelled(self.unit, self.lane)
+        if wanted and self.stop_at_switch and eventtime >= self._stop_at:
             self._stop_at = eventtime + SWITCH_STOP_REPEAT_SECONDS
             try:
                 self.conn.stop_feed_filament(self.slot)
             except Exception as e:
-                self.m._log("debug", f"{self.lane.name}: stop at the head switch failed: {e}")
+                self.m._log("debug", f"{self.lane.name}: stopping the feed failed: {e}")
         return self.reactor.monotonic() + SWITCH_POLL_SECONDS
 
     def _sample_timer(self, eventtime: float) -> float:
@@ -1021,6 +1022,8 @@ class AFC_ACE2_uid:
         # Fires at the end of the insert, after any staging feed. Only a
         # mid-print insert is left for it to cover; see _handle_post_insert.
         self.printer.register_event_handler("afc_ace:post_insert", self._handle_post_insert)
+        # Instead of it, when an eject ended the insert
+        self.printer.register_event_handler("afc_ace:insert_cancelled", self._forget_insert)
         self.gcode.register_command(
             "ACE_READ_UID", self.cmd_ACE_READ_UID,
             desc="Read the tag UID of an ACE 2 lane's spool and set its Spoolman spool")
@@ -1214,6 +1217,21 @@ class AFC_ACE2_uid:
         if lane is None or not getattr(lane, "prep_state", False):
             return lane, None
         return lane, self._slot_uid.get((unit.name, sib))
+
+    @staticmethod
+    def _cancelled(unit: Any, lane: Any) -> bool:
+        """
+        Whether an eject has asked AFC to end the lane's staging. The eject waits
+        for that, and clears the lane itself.
+        """
+        return lane.name in getattr(unit, "_staging_cancel", ())
+
+    def _forget_insert(self, lane: Any) -> None:
+        """
+        Drop what this insert's read noted, so the next one does not find it.
+        """
+        for notes in (self._staged, self._bare, self._tagged):
+            notes.pop(lane.name, None)
 
     def _unit_idle(self, unit: Any) -> bool:
         conn = getattr(unit, "_ace", None)
@@ -2039,6 +2057,9 @@ class AFC_ACE2_uid:
         moved = 0.0
         steps = 0
         while probe["verdict"] in ("marginal", "gone"):
+            if self._cancelled(unit, lane):
+                probe["why"] += "; the lane is being ejected"
+                break
             if steps >= CENTRE_MAX_STEPS:
                 probe["why"] += f"; gave up after {CENTRE_MAX_STEPS} steps"
                 break
@@ -2095,7 +2116,7 @@ class AFC_ACE2_uid:
                     watch: FeedWatch) -> Callable[[], bool]:
         """
         A `give_up` for the scan poll: True once the scan feed has clearly ended,
-        never started, or was stopped by the head switch.
+        never started, or was stopped by the head switch or an eject.
 
         Stopping the poll does not stop the feed - `_stage_scan` still waits the
         feed out and measures what moved - so an early answer here costs a
@@ -2126,7 +2147,8 @@ class AFC_ACE2_uid:
             return int(state["idle"]) >= IDLE_READS
 
         def finished() -> bool:
-            if ctx.get("removed") or watch.at_switch or watch.never_started():
+            if (ctx.get("removed") or watch.at_switch or watch.never_started()
+                    or self._cancelled(unit, watch.lane)):
                 return True
             now = self.reactor.monotonic()
             seen_moving = watch.moving or watch.changed
@@ -2227,7 +2249,7 @@ class AFC_ACE2_uid:
                 unread = Unread(f"the read failed ({e}), letting AFC finish the insert")
                 self._log("debug", f"{lane.name}: staging read traceback "
                           f"[{self._stat_line()}]\n{traceback.format_exc()}")
-        if unread is None or ctx.get("removed"):
+        if unread is None or ctx.get("removed") or self._cancelled(unit, lane):
             return
         if unit._slot_reports_empty(slot):
             ctx["removed"] = True
@@ -2255,7 +2277,7 @@ class AFC_ACE2_uid:
         nothing downstream stops.
 
         :return Optional[Unread]: why no tag of this lane's was read, None when
-            one was, or when the spool is out again
+            one was, or when the spool is out again or on its way out
         """
         # First, before `_stat_reset`: this runs inline from the hook, but every
         # `reactor.pause` in the poll and the brake yields, so the staging hook
@@ -2353,7 +2375,11 @@ class AFC_ACE2_uid:
                                   "the feed for this lane's own")
                         uid = None
                 if uid is None:
-                    ready = unit._wait_for_ace_ready(timeout=unit.prep_ready_timeout)
+                    # Only an AFC that can end a staging takes the lane
+                    ends = {"staging": lane} if hasattr(unit, "_staging_cancel") else {}
+                    ready = unit._wait_for_ace_ready(timeout=unit.prep_ready_timeout, **ends)
+                    if self._cancelled(unit, lane):
+                        return None
                     if unit._slot_reports_empty(slot):
                         ctx["removed"] = True
                         self._log("info", f"{lane.name}: spool removed before the scan feed")
@@ -2375,6 +2401,8 @@ class AFC_ACE2_uid:
             # `_scan_feed` has read them.
             self._busy.discard(reader_key)
         self._log_scan_numbers(lane, float(ctx.get("fed") or 0.0), scan)
+        if self._cancelled(unit, lane):
+            return None
         if uid is None:
             unread = unread or Unread("the scan did not finish")
             if sib_uid and sib_uid in seen:
@@ -2466,7 +2494,7 @@ class AFC_ACE2_uid:
                              if turned is not None else
                              "at an unmeasured point in the scan feed") + f" ({lost})")
             if (uid is None and lost is None and not dead and not watch.at_switch
-                    and not ctx.get("removed")):
+                    and not ctx.get("removed") and not self._cancelled(unit, lane)):
                 # Nothing braked the feed, so make sure it is over. AFC's own
                 # wait first wants to see the slot move, and spends 3s on a feed
                 # that has already ended: only for one that has not.

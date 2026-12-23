@@ -131,6 +131,15 @@ The console says which it was, in one line:
 The lane is left as it is when `remember_spool` is on, when you set its spool by hand while the read
 was running, and when the ACE does not have the patched firmware.
 
+## Moving a lane while another insert is running
+
+The ACE moves one slot at a time, so while a lane is being staged:
+
+- **Ejecting that lane** stops the staging and then ejects it. The tag is not read and nothing is written
+  to the lane.
+- **Ejecting or loading** another lane, or loading the one being staged, waits until the staging is done.
+- **`LANE_MOVE`**, calibration, the feed test and starting feed assist are refused with a warning.
+
 ## Options
 
 ```ini
@@ -220,8 +229,8 @@ trusting a read. The ones worth knowing here:
   fixed.
 - **A spool swapped while the printer is off is not noticed.** The lane shows the previous one until the
   spool is inserted again.
-- **Do not move or eject a lane while it is being staged.** The module cannot account for a move that is
-  not its own. Not fixed.
+- **Do not send the ACE raw moves (`AFC_ACE_CMD`) while a lane is being staged.** Neither AFC nor the
+  module knows about those.
 - **Two tags at equal strength are never resolved,** only detected.
 - **A spool picked before the insert** (`SET_NEXT_SPOOL_ID`) is replaced by the unknown spool when the
   tag is not read.
