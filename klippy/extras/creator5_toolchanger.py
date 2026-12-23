@@ -62,8 +62,14 @@ PURGE_WIPE_PASSES = 25
 PURGE_WIPE_SPEED = 4500.    # mm/min, like G-code F
 PURGE_WIPE_MIN_Z = 2.      # G-code Z: closer than this, lower the bed first
 PURGE_WIPE_FAN = 'fanM106'  # part fan, full for a moment before the strokes
-PURGE_WIPE_FAN_SECONDS = 3.
+PURGE_WIPE_FAN_SECONDS = 2.
 PURGE_WIPE_TRACE_SPEED = 600.  # mm/min, slow enough to watch
+# Circle wipe: loops of a circle that walks along the pad's long side
+PURGE_WIPE_SHAPES = ('strokes', 'circle')
+PURGE_WIPE_CIRCLE_SEGMENTS = 48    # straight moves per circle
+PURGE_WIPE_CIRCLE_DIAMETER = 3.    # mm, never wider than the pad
+PURGE_WIPE_CIRCLE_LOOPS = 30
+PURGE_WIPE_TRACE_LOOPS = 3
 PURGE_WIPE_CORNERS = ('x1', 'y1', 'x2', 'y2')
 
 
@@ -143,6 +149,11 @@ class Creator5Toolchanger:
     purge_wipe_corners = PURGE_WIPE_PAD   # (x1, y1, x2, y2), G-code X/Y
     purge_wipe_passes = PURGE_WIPE_PASSES
     purge_wipe_speed = PURGE_WIPE_SPEED
+    purge_wipe_shape = PURGE_WIPE_SHAPES[0]
+    purge_wipe_diameter = PURGE_WIPE_CIRCLE_DIAMETER
+    purge_wipe_loops = PURGE_WIPE_CIRCLE_LOOPS
+    purge_wipe_accel = None   # mm/s^2 for the wipe moves; None keeps the move's own
+    purge_wipe_fan_seconds = PURGE_WIPE_FAN_SECONDS
     purge_wipe_min_x = PURGE_WIPE_MIN_X
     purge_wipe_max_x = PURGE_WIPE_MAX_X
     purge_wipe_min_y = PURGE_WIPE_MIN_Y
@@ -250,6 +261,25 @@ class Creator5Toolchanger:
         self.max_offset_correction = config.getfloat(
             'max_offset_correction', 3., above=0.)
         self.pickup_accel = config.getfloat('pickup_accel', 8000., above=0.)
+        # Purge wipe moves: acceleration (mm/s^2, unset keeps the printer's),
+        # and the shape: strokes (back and forth) or circle (loops walking
+        # along the pad). C5_PURGE_WIPE saves its own values over these.
+        self.purge_wipe_accel = config.getfloat('purge_wipe_accel', None,
+                                                above=0.)
+        shape = config.get('purge_wipe_shape', PURGE_WIPE_SHAPES[0]).lower()
+        if shape not in PURGE_WIPE_SHAPES:
+            raise config.error('purge_wipe_shape must be strokes or circle')
+        self.purge_wipe_shape = shape
+        self.purge_wipe_diameter = config.getfloat(
+            'purge_wipe_circle_diameter', PURGE_WIPE_CIRCLE_DIAMETER,
+            minval=.5, maxval=13.)
+        self.purge_wipe_loops = config.getint(
+            'purge_wipe_circle_loops', PURGE_WIPE_CIRCLE_LOOPS,
+            minval=1, maxval=200)
+        # Seconds of full part fan before the wipe, to harden the purge
+        self.purge_wipe_fan_seconds = config.getfloat(
+            'purge_wipe_fan_seconds', PURGE_WIPE_FAN_SECONDS,
+            minval=0., maxval=30.)
         # Toolchange moves are short: with the printer's minimum_cruise_ratio
         # they never reach their speed, so a lower ratio lets them use the
         # full pickup_accel. Unset keeps the printer's own.
@@ -488,6 +518,7 @@ class Creator5Toolchanger:
             ('C5_LEAVE_PURGE_BUCKET', self.cmd_leave_purge_bucket),
             ('C5_PURGE_WIPE', self.cmd_purge_wipe),
             ('C5_PURGE_WIPE_TRACE', self.cmd_purge_wipe_trace),
+            ('C5_PURGE_WIPE_NOW', self.cmd_purge_wipe_now),
             ('C5_CHECK_BUILD_PLATE', self.cmd_check_build_plate),
             ('C5_OFFSET_WIZARD', self.cmd_offset_wizard),
             ('C5_BED_SOAK', self.cmd_bed_soak),
@@ -1417,6 +1448,22 @@ class Creator5Toolchanger:
         if 'x' in homed and 'y' in homed:
             self._leave_bucket()
 
+    def cmd_purge_wipe_now(self, gcmd):
+        # Wipe on the pad from the purge spot, as after C5_TOOL_PURGE. For
+        # macros that purge on their own (notower's G1 E purge never reaches
+        # the module's wipe). Does nothing with the purge_wipe switch off.
+        switch = self.purge_wipe_switch
+        if switch is None or not switch.enabled:
+            return
+        if not self._at_purge_spot():
+            gcmd.respond_info('Not wiping: not at the purge spot')
+            return
+        problem = self._purge_wipe_problem()
+        if problem:
+            gcmd.respond_info('Not wiping: %s' % problem)
+            return
+        self._purge_wipe(self.purge_wipe_speed)
+
     def _at_purge_spot(self):
         # G-code position, the same coordinates the bucket moves use
         pos = self.printer.lookup_object('gcode_move').get_status()[
@@ -1468,6 +1515,21 @@ class Creator5Toolchanger:
         speed = number('speed')
         if speed is not None and speed > 0.:
             self.purge_wipe_speed = float(speed)
+        shape = number('shape')
+        if shape is not None and int(shape) in (0, 1):
+            self.purge_wipe_shape = PURGE_WIPE_SHAPES[int(shape)]
+        diameter = number('diameter')
+        if diameter is not None and .5 <= diameter <= 13.:
+            self.purge_wipe_diameter = float(diameter)
+        loops = number('loops')
+        if loops is not None and 1 <= loops <= 200:
+            self.purge_wipe_loops = int(loops)
+        accel = number('accel')
+        if accel is not None and accel >= 0.:
+            self.purge_wipe_accel = float(accel) if accel > 0. else None
+        fan_time = number('fan_time')
+        if fan_time is not None and 0. <= fan_time <= 30.:
+            self.purge_wipe_fan_seconds = float(fan_time)
 
     def _tool_xy_offsets(self):
         # G-code X/Y + offset = carriage X/Y, as _apply_offsets sets it
@@ -1507,6 +1569,40 @@ class Creator5Toolchanger:
                 # Never repeat the point the head is already at
                 if not points or points[-1] != tuple(point):
                     points.append(tuple(point))
+        return points
+
+    def _purge_wipe_path(self, corners, passes, loops=None):
+        # Nozzle points on the pad: back and forth strokes, or loops of a
+        # circle whose centre walks the long side of the pad from the end
+        # farther from the purge spot to the nearer one. The circle is
+        # drawn as straight moves and never wider than the pad's short side.
+        if self.purge_wipe_shape != 'circle':
+            return self._purge_wipe_strokes(corners, passes)
+        low = [min(corners[0], corners[2]), min(corners[1], corners[3])]
+        high = [max(corners[0], corners[2]), max(corners[1], corners[3])]
+        along = 0 if high[0] - low[0] >= high[1] - low[1] else 1
+        across = 1 - along
+        spot = (self.purge_x, self.purge_y)
+        radius = min(self.purge_wipe_diameter, high[across] - low[across]) / 2.
+        middle = (low[across] + high[across]) / 2.
+        if abs(spot[along] - low[along]) >= abs(spot[along] - high[along]):
+            start, finish = low[along], high[along]
+        else:
+            start, finish = high[along], low[along]
+        sign = 1. if finish >= start else -1.
+        first = start + sign * radius
+        last = finish - sign * radius
+        if loops is None:
+            loops = self.purge_wipe_loops
+        count = loops * PURGE_WIPE_CIRCLE_SEGMENTS
+        points = []
+        for step in range(count + 1):
+            angle = 2. * math.pi * step / PURGE_WIPE_CIRCLE_SEGMENTS
+            point = [0., 0.]
+            point[across] = middle + radius * math.cos(angle)
+            point[along] = (first + (last - first) * step / count
+                            + radius * math.sin(angle))
+            points.append((round(point[0], 4), round(point[1], 4)))
         return points
 
     def _purge_wipe_problem(self, corners=None, passes=None):
@@ -1566,14 +1662,15 @@ class Creator5Toolchanger:
         # (C5_LEAVE_PURGE_BUCKET), then to the approach point. Moves are
         # straight lines, so with every point on the pad, every leg stays on
         # the pad or between the purge spot, the pad and the approach point.
-        strokes = self._purge_wipe_strokes(corners, passes)
+        strokes = self._purge_wipe_path(corners, passes)
         spot = (self.purge_x, self.purge_y)
         leave = ([(self.purge_x - self.purge_exit_x, self.purge_y)]
                  if self.purge_exit_x > 0. else [])
         path = ([spot] + strokes + [spot] + leave
                 + [(self.prep_approach_x, self.prep_approach_y)])
         for x, y in strokes:
-            if not (low_x <= x <= high_x and low_y <= y <= high_y):
+            if not (low_x - 1e-6 <= x <= high_x + 1e-6
+                    and low_y - 1e-6 <= y <= high_y + 1e-6):
                 return 'Wipe stroke at X%s Y%s is off the pad.' % (_mm(x),
                                                                    _mm(y))
         for x, y in path:
@@ -1595,8 +1692,18 @@ class Creator5Toolchanger:
                      % (_mm(corners[0]), _mm(corners[1]), _mm(corners[2]),
                         _mm(corners[3]), _mm(size_x), _mm(size_y),
                         'X' if size_x >= size_y else 'Y'))
-        lines.append('Passes: %d, speed: %s mm/min'
+        if self.purge_wipe_shape == 'circle':
+            moves = ('Shape: circle, diameter %s mm (at most the pad width), '
+                     '%d loops, speed: %s mm/min'
+                     % (_mm(self.purge_wipe_diameter), self.purge_wipe_loops,
+                        _mm(self.purge_wipe_speed)))
+        else:
+            moves = ('Passes: %d, speed: %s mm/min'
                      % (self.purge_wipe_passes, _mm(self.purge_wipe_speed)))
+        if self.purge_wipe_accel is not None:
+            moves += ', accel: %s mm/s^2' % _mm(self.purge_wipe_accel)
+        moves += ', fan first: %s s' % _mm(self.purge_wipe_fan_seconds)
+        lines.append(moves)
         strip = self._purge_wipe_strip_limits()
         lines.append('Allowed area: X%s-%s, Y%s or more%s'
                      % (_mm(self.purge_wipe_min_x), _mm(self.purge_wipe_max_x),
@@ -1614,10 +1721,25 @@ class Creator5Toolchanger:
                    for key in PURGE_WIPE_CORNERS]
         passes = gcmd.get_int('PASSES', None, minval=1, maxval=25)
         speed = gcmd.get_float('SPEED', None, minval=300., maxval=12000.)
+        shape = gcmd.get('SHAPE', None)
+        if shape is not None:
+            shape = shape.lower()
+            if shape == 'straight':
+                shape = 'strokes'
+            if shape not in PURGE_WIPE_SHAPES:
+                raise gcmd.error('SHAPE must be STROKES or CIRCLE')
+        diameter = gcmd.get_float('DIAMETER', None, minval=.5, maxval=13.)
+        loops = gcmd.get_int('LOOPS', None, minval=1, maxval=200)
+        # ACCEL=0 goes back to the printer's own acceleration
+        accel = gcmd.get_float('ACCEL', None, minval=0., maxval=100000.)
+        # Seconds of full part fan before the wipe (0 to 30)
+        fan_time = gcmd.get_float('FAN_TIME', None, minval=0., maxval=30.)
         given = [value is not None for value in corners]
         if any(given) and not all(given):
             raise gcmd.error('Give both pad corners: X1= Y1= X2= Y2=')
-        if not any(given) and passes is None and speed is None:
+        if (not any(given) and passes is None and speed is None
+                and shape is None and diameter is None and loops is None
+                and accel is None and fan_time is None):
             gcmd.respond_info(self._purge_wipe_summary())
             return
         rounded = None
@@ -1637,6 +1759,16 @@ class Creator5Toolchanger:
             values.append(('passes', passes))
         if speed is not None:
             values.append(('speed', float(speed)))
+        if shape is not None:
+            values.append(('shape', PURGE_WIPE_SHAPES.index(shape)))
+        if diameter is not None:
+            values.append(('diameter', float(diameter)))
+        if loops is not None:
+            values.append(('loops', loops))
+        if accel is not None:
+            values.append(('accel', float(accel)))
+        if fan_time is not None:
+            values.append(('fan_time', float(fan_time)))
         if self.printer.lookup_object('save_variables', None) is not None:
             for key, value in values:
                 self.gcode.run_script_from_command(
@@ -1648,17 +1780,27 @@ class Creator5Toolchanger:
             self.purge_wipe_passes = passes
         if speed is not None:
             self.purge_wipe_speed = float(speed)
+        if shape is not None:
+            self.purge_wipe_shape = shape
+        if diameter is not None:
+            self.purge_wipe_diameter = float(diameter)
+        if loops is not None:
+            self.purge_wipe_loops = loops
+        if accel is not None:
+            self.purge_wipe_accel = float(accel) if accel > 0. else None
+        if fan_time is not None:
+            self.purge_wipe_fan_seconds = float(fan_time)
         if rounded is not None:
             gcmd.respond_info('Passes set to %d (must be odd).' % passes)
         gcmd.respond_info(self._purge_wipe_summary())
 
-    def _purge_wipe(self, speed, fan=True):
+    def _purge_wipe(self, speed, fan=True, loops=None):
         # From the purge spot over the whole pad and back to the purge spot,
         # so the head leaves from there as after any purge. The caller is at
         # the purge spot and the guard has passed. X/Y only, except lowering
         # the bed to Z2 when the nozzle is closer.
-        strokes = self._purge_wipe_strokes(self.purge_wipe_corners,
-                                           self.purge_wipe_passes)
+        strokes = self._purge_wipe_path(self.purge_wipe_corners,
+                                        self.purge_wipe_passes, loops)
         z = self.printer.lookup_object('gcode_move').get_status()[
             'gcode_position'][2]
         if z < PURGE_WIPE_MIN_Z:
@@ -1671,11 +1813,21 @@ class Creator5Toolchanger:
         if part_fan is not None:
             restore = part_fan.get_status(
                 self.printer.get_reactor().monotonic())['speed']
+        # A wipe mid-print (notower, a runout reload) must not leave the
+        # print at the wipe's acceleration
+        accel = None
+        if self.purge_wipe_accel is not None:
+            accel = self.printer.lookup_object('toolhead').get_status(
+                self.printer.get_reactor().monotonic())['max_accel']
         try:
             if restore is not None:
                 # Hardens the purged strand so the pad can knock it off
                 self._run('SET_FAN_SPEED FAN=%s SPEED=1' % PURGE_WIPE_FAN)
-                self._run('G4 P%d' % (PURGE_WIPE_FAN_SECONDS * 1000))
+                if self.purge_wipe_fan_seconds > 0.:
+                    self._run('G4 P%d' % (self.purge_wipe_fan_seconds * 1000))
+            if accel is not None:
+                self._run('SET_VELOCITY_LIMIT ACCEL=%.0f'
+                          % self.purge_wipe_accel)
             # Into the pad no faster than the hop into the purge spot. A pad
             # in the forward strip is reached through the measured area:
             # straight down its X from Y min_y, not across to it
@@ -1694,9 +1846,13 @@ class Creator5Toolchanger:
             self._move(x=self.purge_x, y=self.purge_y, feed=min(speed, 3000.),
                        machine=False)
         finally:
-            if restore is not None:
-                self._run('SET_FAN_SPEED FAN=%s SPEED=%.3f'
-                          % (PURGE_WIPE_FAN, restore))
+            try:
+                if accel is not None:
+                    self._run('SET_VELOCITY_LIMIT ACCEL=%.0f' % accel)
+            finally:
+                if restore is not None:
+                    self._run('SET_FAN_SPEED FAN=%s SPEED=%.3f'
+                              % (PURGE_WIPE_FAN, restore))
 
     def _refuse_while_printing(self, gcmd):
         stats = self.printer.lookup_object('print_stats', None)
@@ -1725,7 +1881,8 @@ class Creator5Toolchanger:
             try:
                 self._run('G90')
                 self._move_to_prep_bucket()
-                self._purge_wipe(PURGE_WIPE_TRACE_SPEED, fan=False)
+                self._purge_wipe(PURGE_WIPE_TRACE_SPEED, fan=False,
+                                 loops=PURGE_WIPE_TRACE_LOOPS)
                 self._raise_z()
                 # Out of the bucket like any other purge
                 self._leave_bucket()
@@ -2194,9 +2351,28 @@ class Creator5Toolchanger:
         if (not afc.function.is_printing() or afc.in_toolchange
                 or afc.error_state):
             return
+        # A runout or another pause already owns stopping the print. Do not
+        # stack a clog error on top of it while the pause is being requested.
+        pause = self.printer.lookup_object('pause_resume', None)
+        if getattr(pause, 'pause_command_sent', False) is True:
+            return
         name = 'extruder' if tool == 0 else 'extruder%d' % tool
         lane = self._afc_lane(afc, name)
-        if lane is None or afc.current is None:
+        if lane is None:
+            afc.error.AFC_error('T%d wheel failure: AFC active lane is unknown'
+                                % tool, gcmd=gcmd)
+            return
+        # The presence switch owns runout and infinite spool, but it is
+        # debounced (debounce_delay, 10 s on a Creator 5) while the wheel
+        # reports a stop after detection_length mm. At a runout the tail has
+        # already left the switch when the wheel stops, but the debounced state
+        # still says present, so judge by the raw switch: empty means runout,
+        # and its handler takes over once the debounce runs out. Check this
+        # before afc.current: a runout switch clears the active lane as it
+        # unloads, so a runout that trips both sensors must defer here.
+        if not self._tool_start_present(lane.extruder_obj):
+            return
+        if afc.current is None:
             afc.error.AFC_error('T%d wheel failure: AFC active lane is unknown'
                                 % tool, gcmd=gcmd)
             return
@@ -2215,14 +2391,6 @@ class Creator5Toolchanger:
             afc.error.AFC_error(
                 'T%d wheel failure: active tool state is inconsistent; '
                 'print paused' % tool, gcmd=gcmd)
-            return
-        # The presence switch owns runout and infinite spool, but it is
-        # debounced (debounce_delay, 10 s on a Creator 5) while the wheel
-        # reports a stop after detection_length mm. At a runout the tail has
-        # already left the switch when the wheel stops, but the debounced state
-        # still says present, so judge by the raw switch: empty means runout,
-        # and its handler takes over once the debounce runs out.
-        if not self._tool_start_present(lane.extruder_obj):
             return
         # The tail may be between the wheel and the switch: look once more
         self._pause_ms(self.clog_confirm_ms)
@@ -3671,6 +3839,11 @@ class Creator5Toolchanger:
                 'purge_wipe_x2': corners[2], 'purge_wipe_y2': corners[3],
                 'purge_wipe_passes': self.purge_wipe_passes,
                 'purge_wipe_speed': self.purge_wipe_speed,
+                'purge_wipe_shape': self.purge_wipe_shape,
+                'purge_wipe_circle_diameter': self.purge_wipe_diameter,
+                'purge_wipe_circle_loops': self.purge_wipe_loops,
+                'purge_wipe_accel': self.purge_wipe_accel or 0.,
+                'purge_wipe_fan_seconds': self.purge_wipe_fan_seconds,
                 'purge_wipe_min_x': self.purge_wipe_min_x,
                 'purge_wipe_max_x': self.purge_wipe_max_x,
                 'purge_wipe_min_y': self.purge_wipe_min_y,

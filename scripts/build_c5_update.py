@@ -412,7 +412,7 @@ BOARD_PROFILES = {
             "identify offset=%u count=%c", "allocate_oids count=%c",
             "get_config",
             "finalize_config crc=%u", "get_clock", "get_uptime",
-            "emergency_stop", "clear_shutdown", "reset",
+            "emergency_stop", "clear_shutdown", "reset", "boot_restart",
             ("config_stepper oid=%c step_pin=%c dir_pin=%c "
              "invert_step=%c step_pulse_ticks=%u"),
             "queue_step oid=%c interval=%u count=%hu add=%hi",
@@ -517,6 +517,7 @@ BOARD_PROFILES = {
             "identify offset=%u count=%c", "allocate_oids count=%c",
             "get_config", "finalize_config crc=%u", "get_clock",
             "get_uptime", "emergency_stop", "clear_shutdown", "reset",
+            "boot_restart",
             ("config_digital_out oid=%c pin=%u value=%c default_value=%c "
              "max_duration=%u"),
             "set_digital_out_pwm_cycle oid=%c cycle_ticks=%u",
@@ -591,6 +592,7 @@ BOARD_PROFILES = {
             "identify offset=%u count=%c", "set_trigger_threshold threshold=%i",
             "get_mcu_version", "get_basic_param num=%u",
             "remove_peel action=%u", "clear_shutdown", "emergency_stop",
+            "boot_restart",
             "get_uptime", "get_clock", "finalize_config crc=%u",
             "get_config", "allocate_oids count=%c",
             "stepper_stop_on_trigger oid=%c trsync_oid=%c",
@@ -1024,6 +1026,11 @@ def _load_dictionary(board, data):
         raise ToolError(
     "dictionary is missing required response membership: %s" %
      sorted(missing_responses)[0])
+    # Stock 2.0.2 IAPCommand reads this id as an unsigned JSON integer and
+    # gives up on a negative one
+    boot_restart = classified.get("boot_restart")
+    if boot_restart is not None and boot_restart[0] < 0:
+        raise ToolError("boot_restart has a negative command id")
     command_names = {item.split(" ", 1)[0]
                                 for item in message_types["command"]}
     response_names = {item.split(" ", 1)[0]

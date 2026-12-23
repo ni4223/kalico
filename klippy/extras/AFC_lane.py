@@ -49,6 +49,10 @@ EXCLUDE_TYPES = ONLY_LOAD_TYPES + [ "ViViD"]
 # These are more for name that could be in config files
 INVALID_UNIT_NAMES = ["AFC_buffer", "AFC_button", "AFC_extruder",
                       "AFC_hub", "AFC_lane", "AFC_led", "AFC_prep", "AFC_stepper"]
+# Lowest hotend temperature that can extrude plastic. The stock configs set
+# min_extrude_temp to -200 so cold moves work, so the runout switch needs its
+# own floor.
+MIN_PRINT_TEMP = 150.
 
 class AssistActive(Enum):
     YES = 1
@@ -1303,11 +1307,20 @@ class AFCLane:
             source_heater = self.extruder_obj.toolhead_extruder.get_heater()
             if target_temp is None:
                 target_temp = source_heater.target_temp
-            if target_temp <= source_heater.min_extrude_temp:
-                raise RuntimeError("source hotend has no printable target temperature")
+            if (target_temp < MIN_PRINT_TEMP
+                    or target_temp <= source_heater.min_extrude_temp):
+                raise RuntimeError(
+                    "switch temperature %.0f C is not a printable temperature"
+                    % target_temp)
             target_heater = replacement.extruder_obj.toolhead_extruder.get_heater()
             self.printer.lookup_object('heaters').set_temperature(
-                target_heater, target_temp, wait=True)
+                target_heater, target_temp)
+            # Wait until the hotend reaches at least the target. Heater
+            # check_busy also waits to settle within 1 C, which never happens
+            # when the target is below the heated bed or chamber.
+            self.gcode.run_script_from_command(
+                'TEMPERATURE_WAIT SENSOR=%s MINIMUM=%.1f'
+                % (target_heater.get_name(), target_temp))
             self.afc.CHANGE_TOOL(replacement, restore_pos=False, gcmd=gcmd)
             if self.afc.error_state or not replacement.extruder_obj.on_shuttle():
                 raise RuntimeError("replacement tool did not attach")

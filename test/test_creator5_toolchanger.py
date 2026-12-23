@@ -489,6 +489,32 @@ class Creator5OffsetTests(unittest.TestCase):
         lane._perform_infinite_runout.assert_not_called()
         afc.error.AFC_error.assert_not_called()
 
+    def test_wheel_failure_during_runout_switch_defers_to_empty_switch(self):
+        afc = self._afc_tool_fixture()
+        afc.current = None
+        afc.tools['extruder'].tool_start_state = False
+        self.board.printer.lookup_object.side_effect = (
+            lambda name, default=None: afc if name == 'AFC' else default)
+        self.board.attached_tool_from_pins = mock.Mock(return_value=0)
+
+        self.board.cmd_wheel_runout(GCmd(TOOL=0))
+
+        afc.error.AFC_error.assert_not_called()
+        self.board.attached_tool_from_pins.assert_not_called()
+
+    def test_wheel_failure_during_requested_pause_is_ignored(self):
+        afc = self._afc_tool_fixture()
+        pause = types.SimpleNamespace(pause_command_sent=True)
+        self.board.printer.lookup_object.side_effect = (
+            lambda name, default=None:
+            afc if name == 'AFC' else pause if name == 'pause_resume' else default)
+        self.board.attached_tool_from_pins = mock.Mock(return_value=0)
+
+        self.board.cmd_wheel_runout(GCmd(TOOL=0))
+
+        afc.error.AFC_error.assert_not_called()
+        self.board.attached_tool_from_pins.assert_not_called()
+
     def test_wheel_failure_with_absent_filament_defers_to_afc_runout(self):
         afc = mock.Mock(current='extruder1', in_toolchange=False,
                         error_state=False)
@@ -2792,7 +2818,7 @@ class Creator5PurgeWipeSettingsTests(unittest.TestCase):
         self.assertEqual(command.message.splitlines(), [
             'Purge wipe: OFF',
             'Pad: X265.5 Y246 to X267 Y258 (1.5 x 12 mm), wipes along Y',
-            'Passes: 25, speed: 4500 mm/min',
+            'Passes: 25, speed: 4500 mm/min, fan first: 2 s',
             'Allowed area: X263-276, Y251 or more (Y246 or more within '
             'X264-267)'])
         self.assertEqual(self._saved_lines(), [])
@@ -3002,7 +3028,7 @@ class Creator5PurgeWipeMotionTests(unittest.TestCase):
                'G1 X273.0000 Y254.0000 F5000', 'G1 X263.0000 Y254.0000 F5000',
                'G1 X263.0000 Y257.0000 F5000', 'G1 X273.0000 Y257.0000 F5000',
                'G1 X276.5000 Y257.0000 F3000']
-    FAN_ON = ['SET_FAN_SPEED FAN=fanM106 SPEED=1', 'G4 P3000']
+    FAN_ON = ['SET_FAN_SPEED FAN=fanM106 SPEED=1', 'G4 P2000']
     FAN_BACK = 'SET_FAN_SPEED FAN=fanM106 SPEED=0.500'
 
     def setUp(self):
@@ -3209,7 +3235,7 @@ class Creator5PurgeWipeMotionTests(unittest.TestCase):
         board.purge_wipe_passes, board.purge_wipe_speed = 25, 4500.
         board.cmd_purge(GCmd(LENGTH=20.))
         lines = self._lines()
-        moves = lines[lines.index('G4 P3000') + 1:-2]
+        moves = lines[lines.index('G4 P2000') + 1:-2]
         self.assertEqual(moves[:3], ['G1 X264.0000 Y251.0000 F3000',
                                      'G1 X264.0000 Y246.0000 F3000',
                                      'G1 X264.0000 Y257.0000 F4500'])
@@ -3226,10 +3252,184 @@ class Creator5PurgeWipeMotionTests(unittest.TestCase):
         board.purge_wipe_passes = 1
         board.cmd_purge(GCmd(LENGTH=20.))
         lines = self._lines()
-        self.assertEqual(lines[lines.index('G4 P3000') + 1:-2], [
+        self.assertEqual(lines[lines.index('G4 P2000') + 1:-2], [
             'G1 X265.0000 Y251.0000 F3000', 'G1 X265.0000 Y246.0000 F3000',
             'G1 X265.0000 Y250.0000 F5000', 'G1 X265.0000 Y251.0000 F5000',
             'G1 X276.5000 Y257.0000 F3000'])
+
+
+class Creator5PurgeWipeShapeAccelTests(unittest.TestCase):
+    """Circle wipe, wipe acceleration and C5_PURGE_WIPE_NOW."""
+
+    setUp_board = Creator5OffsetTests.setUp
+    PAD = (264., 246., 267., 257.)   # 3 x 11 mm, along Y
+    setUp = Creator5PurgeWipeMotionTests.setUp
+    _fixture = Creator5PurgeWipeMotionTests._fixture
+    _lines = Creator5PurgeWipeMotionTests._lines
+
+    def _circle(self, board, diameter=5., loops=2):
+        board.purge_x, board.purge_y = 276., 257.
+        board.purge_wipe_shape = 'circle'
+        board.purge_wipe_diameter, board.purge_wipe_loops = diameter, loops
+        return board._purge_wipe_path(self.PAD, 3)
+
+    def test_circle_is_capped_to_the_pad_width_and_stays_on_it(self):
+        board = self._fixture('standby')
+        points = self._circle(board)
+        xs = [x for x, _ in points]
+        ys = [y for _, y in points]
+        # 5 mm asked, 3 mm pad: radius 1.5 about the pad's middle X
+        self.assertAlmostEqual(min(xs), 264.)
+        self.assertAlmostEqual(max(xs), 267.)
+        self.assertGreaterEqual(min(ys), 246. - 1e-6)
+        self.assertLessEqual(max(ys), 257. + 1e-6)
+        self.assertEqual(len(points),
+                         2 * MODULE.PURGE_WIPE_CIRCLE_SEGMENTS + 1)
+
+    def test_circle_walks_from_the_far_end_to_the_purge_spot_end(self):
+        board = self._fixture('standby')
+        points = self._circle(board, diameter=3., loops=4)
+        # Purge spot is at Y257: start at Y246 + r, finish at Y257 - r
+        self.assertAlmostEqual(points[0][1], 247.5)
+        self.assertAlmostEqual(points[-1][1], 255.5)
+
+    def test_circle_passes_the_guard(self):
+        board = self._fixture('standby')
+        board.purge_x, board.purge_y = 276., 257.
+        board.purge_wipe_shape = 'circle'
+        board.purge_wipe_diameter, board.purge_wipe_loops = 5., 3
+        board.purge_wipe_corners = self.PAD
+        board.measurements = [[15.8, 213.899, 1.4] for _ in range(4)]
+        self.assertIsNone(board._purge_wipe_problem())
+
+    def test_accel_is_set_for_the_wipe_and_put_back(self):
+        board = self._fixture('paused')
+        self.limits['max_accel'] = 20000.
+        board.purge_wipe_accel = 8000.
+        board.cmd_purge(GCmd(LENGTH=20.))
+        lines = self._lines()
+        start = lines.index('SET_VELOCITY_LIMIT ACCEL=8000')
+        back = lines.index('SET_VELOCITY_LIMIT ACCEL=20000')
+        self.assertLess(start, back)
+        # Every wipe move runs at the wipe accel
+        moves = [i for i, line in enumerate(lines) if line.startswith('G1 X')]
+        self.assertTrue(all(start < i < back for i in moves))
+
+    def test_no_accel_set_leaves_the_accel_alone(self):
+        board = self._fixture('paused')
+        board.cmd_purge(GCmd(LENGTH=20.))
+        self.assertFalse([line for line in self._lines()
+                          if 'SET_VELOCITY_LIMIT' in line])
+
+    def test_wipe_now_wipes_at_the_purge_spot_only(self):
+        board = self._fixture('printing', position=(276.5, 257., 5.4))
+        board.purge_x, board.purge_y = 276.5, 257.
+        board.measurements = [[15.8, 213.899, 1.4] for _ in range(4)]
+        board.purge_wipe_corners = (263., 251., 273., 257.)
+        command = GCmd()
+        board.cmd_purge_wipe_now(command)
+        self.assertEqual(self._lines(),
+                         Creator5PurgeWipeMotionTests.FAN_ON
+                         + Creator5PurgeWipeMotionTests.STROKES
+                         + [Creator5PurgeWipeMotionTests.FAN_BACK])
+        board = self._fixture('printing', position=(120., 80., 5.4))
+        board.purge_x, board.purge_y = 276.5, 257.
+        command = GCmd()
+        board.cmd_purge_wipe_now(command)
+        self.assertEqual(self._lines(), [])
+        self.assertEqual(command.messages,
+                         ['Not wiping: not at the purge spot'])
+
+    def test_fan_time_sets_the_dwell_before_the_wipe(self):
+        board = self._fixture('paused')
+        board.purge_wipe_fan_seconds = 1.5
+        board.cmd_purge(GCmd(LENGTH=20.))
+        lines = self._lines()
+        fan = lines.index('SET_FAN_SPEED FAN=fanM106 SPEED=1')
+        self.assertEqual(lines[fan + 1], 'G4 P1500')
+        board = self._fixture('paused')
+        board.purge_wipe_fan_seconds = 0.
+        board.cmd_purge(GCmd(LENGTH=20.))
+        self.assertFalse([line for line in self._lines()
+                          if line.startswith('G4')])
+
+    def test_wipe_now_does_nothing_with_the_switch_off(self):
+        board = self._fixture('printing', wipe=False)
+        command = GCmd()
+        board.cmd_purge_wipe_now(command)
+        self.assertEqual((self._lines(), command.messages), ([], []))
+
+
+class Creator5PurgeWipeShapeSettingsTests(unittest.TestCase):
+    """C5_PURGE_WIPE SHAPE/DIAMETER/LOOPS/ACCEL, saved and reloaded."""
+
+    setUp_board = Creator5OffsetTests.setUp
+    setUp = Creator5PurgeWipeSettingsTests.setUp
+    _saved_lines = Creator5PurgeWipeSettingsTests._saved_lines
+
+    def test_saves_circle_settings_and_accel(self):
+        command = GCmd(SHAPE='circle', DIAMETER=5., LOOPS=15, ACCEL=8000.)
+        self.board.cmd_purge_wipe(command)
+        self.assertEqual(self._saved_lines(), [
+            'SAVE_VARIABLE VARIABLE=c5_purge_wipe_shape VALUE=1',
+            'SAVE_VARIABLE VARIABLE=c5_purge_wipe_diameter VALUE=5.0',
+            'SAVE_VARIABLE VARIABLE=c5_purge_wipe_loops VALUE=15',
+            'SAVE_VARIABLE VARIABLE=c5_purge_wipe_accel VALUE=8000.0'])
+        self.assertEqual((self.board.purge_wipe_shape,
+                          self.board.purge_wipe_diameter,
+                          self.board.purge_wipe_loops,
+                          self.board.purge_wipe_accel),
+                         ('circle', 5., 15, 8000.))
+        self.assertIn('Shape: circle, diameter 5 mm (at most the pad width), '
+                      '15 loops, speed: 4500 mm/min, accel: 8000 mm/s^2, '
+                      'fan first: 2 s',
+                      command.message)
+
+    def test_straight_means_strokes_and_accel_0_clears(self):
+        self.board.purge_wipe_accel = 8000.
+        self.board.purge_wipe_shape = 'circle'
+        command = GCmd(SHAPE='STRAIGHT', ACCEL=0.)
+        self.board.cmd_purge_wipe(command)
+        self.assertEqual((self.board.purge_wipe_shape,
+                          self.board.purge_wipe_accel), ('strokes', None))
+        self.assertIn('Passes: 25, speed: 4500 mm/min, fan first: 2 s\n',
+                      command.message)
+
+    def test_fan_time_is_saved_and_shown(self):
+        command = GCmd(FAN_TIME=4.)
+        self.board.cmd_purge_wipe(command)
+        self.assertEqual(self._saved_lines(), [
+            'SAVE_VARIABLE VARIABLE=c5_purge_wipe_fan_time VALUE=4.0'])
+        self.assertEqual(self.board.purge_wipe_fan_seconds, 4.)
+        self.assertIn('fan first: 4 s', command.message)
+        self.saved.allVariables.update({'c5_purge_wipe_fan_time': 1.5})
+        self.board._load_purge_wipe()
+        self.assertEqual(self.board.purge_wipe_fan_seconds, 1.5)
+
+    def test_bad_shape_is_refused(self):
+        with self.assertRaises(RuntimeError):
+            self.board.cmd_purge_wipe(GCmd(SHAPE='zigzag'))
+        self.assertEqual(self._saved_lines(), [])
+
+    def test_saved_settings_load_and_bad_ones_are_ignored(self):
+        self.saved.allVariables.update({
+            'c5_purge_wipe_shape': 1, 'c5_purge_wipe_diameter': 4.,
+            'c5_purge_wipe_loops': 20, 'c5_purge_wipe_accel': 6000.})
+        self.board._load_purge_wipe()
+        self.assertEqual((self.board.purge_wipe_shape,
+                          self.board.purge_wipe_diameter,
+                          self.board.purge_wipe_loops,
+                          self.board.purge_wipe_accel),
+                         ('circle', 4., 20, 6000.))
+        self.saved.allVariables.update({
+            'c5_purge_wipe_shape': 7, 'c5_purge_wipe_diameter': 40.,
+            'c5_purge_wipe_loops': 0, 'c5_purge_wipe_accel': 0})
+        self.board._load_purge_wipe()
+        self.assertEqual((self.board.purge_wipe_shape,
+                          self.board.purge_wipe_diameter,
+                          self.board.purge_wipe_loops,
+                          self.board.purge_wipe_accel),
+                         ('circle', 4., 20, None))
 
 
 if __name__ == '__main__':

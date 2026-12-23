@@ -84,7 +84,8 @@ class Creator5AfcSensorTest(unittest.TestCase):
 
     def test_infinite_spool_changes_to_selected_loaded_head(self):
         runout = load_method('AFC_lane.py', 'AFCLane',
-                             '_perform_creator5_infinite_runout')
+                             '_perform_creator5_infinite_runout',
+                             {'MIN_PRINT_TEMP': 150.})
         source = mock.Mock(name='source')
         source.name = 'extruder'
         source.runout_lane = 'extruder2'
@@ -95,20 +96,24 @@ class Creator5AfcSensorTest(unittest.TestCase):
         target.extruder_obj.creator5_tool_index = 2
         target.extruder_obj.tool_start_state = True
         target.extruder_obj.on_shuttle.return_value = True
+        heater = target.extruder_obj.toolhead_extruder.get_heater.return_value
+        heater.get_name.return_value = 'extruder2'
         source.afc.lanes = {'extruder2': target}
         source.afc.error_state = False
+        gcmd = mock.Mock()
 
-        runout(source)
+        runout(source, gcmd=gcmd)
 
         source.afc.CHANGE_TOOL.assert_called_once_with(
-            target, restore_pos=False)
+            target, restore_pos=False, gcmd=gcmd)
         source.printer.lookup_object.return_value.set_temperature.assert_called_once_with(
-            target.extruder_obj.toolhead_extruder.get_heater.return_value,
-            220, wait=True)
-        source.gcode.run_script_from_command.assert_called_once_with(
-            'AFC_SWAP_MAPPING FROM=extruder TO=extruder2')
+            heater, 220)
+        self.assertEqual(
+            source.gcode.run_script_from_command.call_args_list,
+            [mock.call('TEMPERATURE_WAIT SENSOR=extruder2 MINIMUM=220.0'),
+             mock.call('AFC_SWAP_MAPPING FROM=extruder TO=extruder2')])
         target.set_tool_loaded.assert_called_once_with(
-            normal_toolchange=True)
+            normal_toolchange=True, gcmd=gcmd)
         source.afc.restore_pos.assert_called_once_with(
             move_z_first=False, keep_offsets=True)
         source.afc.error.pause_resume.send_resume_command.assert_called_once()
@@ -168,9 +173,32 @@ class Creator5AfcSensorTest(unittest.TestCase):
         source.logger.info.assert_not_called()
         self.assertFalse(source.load_active)
 
+    def test_infinite_spool_refuses_below_printable_temperature(self):
+        runout = load_method('AFC_lane.py', 'AFCLane',
+                             '_perform_creator5_infinite_runout',
+                             {'MIN_PRINT_TEMP': 150.})
+        source = mock.Mock(name='source')
+        source.runout_lane = 'extruder2'
+        source.extruder_obj.toolhead_extruder.get_heater.return_value.target_temp = 40
+        source.extruder_obj.toolhead_extruder.get_heater.return_value.min_extrude_temp = -200
+        target = mock.Mock(name='target')
+        target.extruder_obj.creator5_tool_index = 2
+        target.extruder_obj.tool_start_state = True
+        source.afc.lanes = {'extruder2': target}
+        source.afc.error_state = False
+        gcmd = mock.Mock()
+
+        runout(source, target_temp=40., gcmd=gcmd)
+
+        source.afc.error.AFC_error.assert_called_once()
+        source.printer.lookup_object.return_value.set_temperature.assert_not_called()
+        source.afc.CHANGE_TOOL.assert_not_called()
+        source.afc.error.pause_resume.send_resume_command.assert_not_called()
+
     def test_infinite_spool_does_not_change_to_empty_head(self):
         runout = load_method('AFC_lane.py', 'AFCLane',
-                             '_perform_creator5_infinite_runout')
+                             '_perform_creator5_infinite_runout',
+                             {'MIN_PRINT_TEMP': 150.})
         source = mock.Mock(name='source')
         source.runout_lane = 'extruder2'
         target = mock.Mock(name='target')
@@ -178,7 +206,7 @@ class Creator5AfcSensorTest(unittest.TestCase):
         target.extruder_obj.tool_start_state = False
         source.afc.lanes = {'extruder2': target}
 
-        runout(source)
+        runout(source, gcmd=mock.Mock())
 
         source.afc.CHANGE_TOOL.assert_not_called()
         source.afc.error.pause_resume.send_resume_command.assert_not_called()
@@ -186,7 +214,8 @@ class Creator5AfcSensorTest(unittest.TestCase):
 
     def test_infinite_spool_keeps_print_paused_on_swap_failure(self):
         runout = load_method('AFC_lane.py', 'AFCLane',
-                             '_perform_creator5_infinite_runout')
+                             '_perform_creator5_infinite_runout',
+                             {'MIN_PRINT_TEMP': 150.})
         source = mock.Mock(name='source', map='T1')
         source.name = 'extruder1'
         source.runout_lane = 'extruder3'
@@ -196,14 +225,16 @@ class Creator5AfcSensorTest(unittest.TestCase):
         target.name = 'extruder3'
         target.extruder_obj.creator5_tool_index = 3
         target.extruder_obj.tool_start_state = True
+        target.extruder_obj.toolhead_extruder.get_heater.return_value.get_name.return_value = 'extruder3'
         source.afc.lanes = {'extruder3': target}
         source.afc.CHANGE_TOOL.side_effect = RuntimeError('grab failed')
 
-        runout(source)
+        runout(source, gcmd=mock.Mock())
 
         source.afc.error.AFC_error.assert_called_once()
         source.afc.error.pause_resume.send_resume_command.assert_not_called()
-        source.gcode.run_script_from_command.assert_not_called()
+        source.gcode.run_script_from_command.assert_called_once_with(
+            'TEMPERATURE_WAIT SENSOR=extruder3 MINIMUM=230.0')
         source.afc.restore_pos.assert_not_called()
 
 

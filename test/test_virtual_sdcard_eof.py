@@ -686,6 +686,25 @@ class VirtualSDEOFTests(unittest.TestCase):
             'MATERIAL2=UNKNOWN MATERIAL3=UNKNOWN '
             'USED_TOOLS=0,3 DENSITY0=1.24 DENSITY3=1.38 POOP=1.5')
 
+    def test_poop_passes_each_used_tools_toolchange_retract(self):
+        text = ('; poop=0.05\nM109 S220\nT0\nG1 X10\n'
+                '; filament used [mm] = 3745.08, 0.00, 0.00, 650.04\n'
+                '; filament_density = 1.24,1.27,1.04,1.38\n'
+                '; filament_retract_length_toolchange = nil,nil,nil,2.5\n'
+                '; retract_length_toolchange = 3,3,3,3\n')
+        self.assertTrue(MODULE.creator5_start_command(text, '').endswith(
+            'USED_TOOLS=0,3 DENSITY0=1.24 DENSITY3=1.38 '
+            'RETRACT0=3 RETRACT3=2.5 POOP=0.05'))
+
+    def test_no_retract_without_poop_or_without_a_setting(self):
+        settings = ('; filament used [mm] = 3745.08, 0.00, 0.00, 650.04\n'
+                    '; retract_length_toolchange = 3,3,3,3\n')
+        self.assertNotIn('RETRACT', MODULE.creator5_start_command(
+            'M109 S220\nT0\n' + settings, ''))
+        self.assertNotIn('RETRACT', MODULE.creator5_start_command(
+            '; poop=0.05\nM109 S220\nT0\n'
+            '; retract_length_toolchange = 0,0,0,0\n', ''))
+
     def test_poop_without_grams_is_the_default_and_zero_is_off(self):
         bare = MODULE.creator5_start_command('POOP=\nM109 S220\n', '')
         self.assertTrue(bare.endswith(' POOP=0.05'))

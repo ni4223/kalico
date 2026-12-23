@@ -7,6 +7,32 @@
 
 import json
 import logging
+import re
+
+# Plain moves as slicers write them. Anything else takes the normal path.
+_NUM = r"([-+.\d]+)"
+SKIP_MOVE_R = re.compile(
+    r"\s*(?:G[01](?=\s)|(G[23])(?=\s))"
+    r"(?:\s+X{n})?(?:\s+Y{n})?(?:\s+Z{n})?"
+    r"(?:\s+I{n})?(?:\s+J{n})?(?:\s+E{n})?(?:\s+F{n})?"
+    r"\s*(?:;.*)?$".replace("{n}", _NUM)
+)
+# Lines handled between two looks at the clock
+SKIP_BATCH = 32
+
+
+class ExtruderState:
+    # Each extruder has its own E position, so its records are kept apart
+    def __init__(self, num_coord, pos_e):
+        self.offset = [0.0] * num_coord
+        self.max_extruded = self.max_excluded = pos_e
+        self.last_extruded = self.last_excluded = pos_e
+        # Retraction left to correct on this extruder's next E or XY move
+        self.adj = 0.0
+        # Moves were skipped since this extruder's last normal move
+        self.skipped = False
+        # A normal move showed how far this extruder is retracted
+        self.known = False
 
 
 class ExcludeObject:
@@ -14,6 +40,7 @@ class ExcludeObject:
         self.printer = config.get_printer()
         self.gcode = self.printer.lookup_object("gcode")
         self.gcode_move = self.printer.load_object(config, "gcode_move")
+        self.arc_support = None
 
         if not config.getboolean("enable_exclude_object", True):
             return
@@ -63,10 +90,7 @@ class ExcludeObject:
             self.next_transform = self.gcode_move.set_move_transform(
                 self, force=True
             )
-            self.extrusion_offsets = {}
-            self.max_position_extruded = 0
-            self.max_position_excluded = 0
-            self.extruder_adj = 0
+            self.extruder_states = {}
             self.initial_extrusion_moves = 5
             self.last_position = [0.0, 0.0, 0.0, 0.0]
 
@@ -76,6 +100,10 @@ class ExcludeObject:
 
     def _handle_connect(self):
         self.toolhead = self.printer.lookup_object("toolhead")
+        self.arc_support = self.printer.lookup_object("gcode_arcs", None)
+        sdcard = self.printer.lookup_object("virtual_sdcard", None)
+        if sdcard is not None:
+            sdcard.skip_moves = self.skip_moves
 
     def _unregister_transform(self):
         if self.next_transform:
@@ -102,38 +130,50 @@ class ExcludeObject:
         self._reset_state()
         self._unregister_transform()
 
-    def _get_extrusion_offsets(self, num_coord):
+    def _get_extruder_state(self, pos):
         ename = self.toolhead.get_extruder().get_name()
-        offset = self.extrusion_offsets.get(ename)
-        if offset is None:
-            offset = [0.0] * num_coord
-            self.extrusion_offsets[ename] = offset
-        if len(offset) < num_coord:
-            offset.extend([0.0] * (num_coord - len(offset)))
-        return offset
+        state = self.extruder_states.get(ename)
+        if state is None:
+            state = ExtruderState(len(pos), pos[3])
+            self.extruder_states[ename] = state
+        offset = state.offset
+        if len(offset) < len(pos):
+            offset.extend([0.0] * (len(pos) - len(offset)))
+        return state
 
     def get_position(self):
         pos = self.next_transform.get_position()
-        offset = self._get_extrusion_offsets(len(pos))
+        offset = self._get_extruder_state(pos).offset
         for i in range(len(pos)):
             self.last_position[i] = pos[i] + offset[i]
         return list(self.last_position)
 
     def _normal_move(self, newpos, speed):
-        offset = self._get_extrusion_offsets(len(newpos))
+        state = self._get_extruder_state(newpos)
+        offset = state.offset
 
-        if (
-            self.initial_extrusion_moves > 0
-            and self.last_position[3] != newpos[3]
-        ):
-            # Since the transform is not loaded until there is a request to
-            # exclude an object, the transform needs to track a few extrusions
-            # to get the state of the extruder
-            self.initial_extrusion_moves -= 1
+        if state.skipped:
+            state.skipped = False
+            if state.known:
+                # This adjustment value is used to compensate for any
+                # retraction differences between the last object this extruder
+                # printed and the excluded one.
+                state.adj = (state.max_excluded - state.last_excluded) - (
+                    state.max_extruded - state.last_extruded
+                )
+
+        if self.last_position[3] != newpos[3]:
+            state.known = True
+            if self.initial_extrusion_moves > 0:
+                # Since the transform is not loaded until there is a request
+                # to exclude an object, the transform needs to track a few
+                # extrusions to get the state of the extruder
+                self.initial_extrusion_moves -= 1
 
         self.last_position[:] = newpos
         self.last_position_extruded[:] = self.last_position
-        self.max_position_extruded = max(self.max_position_extruded, newpos[3])
+        state.last_extruded = newpos[3]
+        state.max_extruded = max(state.max_extruded, newpos[3])
 
         # These next few conditionals handle the moves immediately after leaving
         # and excluded object.  The toolhead is at the end of the last printed
@@ -149,18 +189,15 @@ class ExcludeObject:
             for i in range(len(newpos)):
                 if i != 3:
                     offset[i] = 0
-            offset[3] += self.extruder_adj
-            self.extruder_adj = 0
+            offset[3] += state.adj
+            state.adj = 0.0
 
         if offset[2] != 0 and newpos[2] != self.last_position_excluded[2]:
             offset[2] = 0
 
-        if (
-            self.extruder_adj != 0
-            and newpos[3] != self.last_position_excluded[3]
-        ):
-            offset[3] += self.extruder_adj
-            self.extruder_adj = 0
+        if state.adj != 0 and newpos[3] != state.last_excluded:
+            offset[3] += state.adj
+            state.adj = 0.0
 
         tx_pos = newpos[:]
         for i in range(len(newpos)):
@@ -168,14 +205,17 @@ class ExcludeObject:
         self.next_transform.move(tx_pos, speed)
 
     def _ignore_move(self, newpos, speed):
-        offset = self._get_extrusion_offsets(len(newpos))
+        state = self._get_extruder_state(newpos)
+        offset = state.offset
         for i in range(len(newpos)):
             if i != 3:
                 offset[i] = newpos[i] - self.last_position_extruded[i]
         offset[3] = offset[3] + newpos[3] - self.last_position[3]
         self.last_position[:] = newpos
         self.last_position_excluded[:] = self.last_position
-        self.max_position_excluded = max(self.max_position_excluded, newpos[3])
+        state.last_excluded = newpos[3]
+        state.max_excluded = max(state.max_excluded, newpos[3])
+        state.skipped = True
 
     def _move_into_excluded_region(self, newpos, speed):
         self.in_excluded_region = True
@@ -183,14 +223,6 @@ class ExcludeObject:
 
     def _move_from_excluded_region(self, newpos, speed):
         self.in_excluded_region = False
-
-        # This adjustment value is used to compensate for any retraction
-        # differences between the last object printed and excluded one.
-        self.extruder_adj = (
-            self.max_position_excluded
-            - self.last_position_excluded[3]
-            - (self.max_position_extruded - self.last_position_extruded[3])
-        )
         self._normal_move(newpos, speed)
 
     def _test_in_excluded_region(self):
@@ -222,6 +254,92 @@ class ExcludeObject:
                 self._move_from_excluded_region(newpos, speed)
             else:
                 self._normal_move(newpos, speed)
+
+    def skip_moves(self, lines, deadline):
+        # Take the moves at the end of lines (next line last) that belong to
+        # an excluded object, only tracking the position. Dispatching each one
+        # to _ignore_move() ends in the same state, but takes so much CPU that
+        # the move buffer runs dry. Stops at the first other line, or at the
+        # deadline. Returns the bytes taken and the highest G-code Z.
+        gcode_move = self.gcode_move
+        if (
+            not self.in_excluded_region
+            or not self._test_in_excluded_region()
+            or gcode_move.move_transform is not self
+        ):
+            return 0, None
+        handlers = self.gcode.gcode_handlers
+        if (
+            handlers.get("G0") != gcode_move.cmd_G1
+            or handlers.get("G1") != gcode_move.cmd_G1
+        ):
+            return 0, None
+        absolute = gcode_move.absolute_coord
+        absolute_e = absolute and gcode_move.absolute_extrude
+        arcs = (
+            absolute
+            and self.arc_support is not None
+            and handlers.get("G2") == self.arc_support.cmd_G2
+            and handlers.get("G3") == self.arc_support.cmd_G3
+        )
+        factor = gcode_move.extrude_factor
+        base_x, base_y, base_z, base_e = gcode_move.base_position[:4]
+        x, y, z, e = gcode_move.last_position[:4]
+        state = self._get_extruder_state(gcode_move.last_position)
+        max_e = state.max_excluded
+        top_z = z
+        speed = None
+        match = SKIP_MOVE_R.match
+        monotonic = self.printer.get_reactor().monotonic
+        count = size = 0
+        while lines:
+            line = lines[-1]
+            move = match(line)
+            if move is None:
+                break
+            arc, mx, my, mz, mi, mj, me, mf = move.groups()
+            try:
+                if arc is not None:
+                    if not arcs or not (float(mi or 0) or float(mj or 0)):
+                        break
+                elif mi is not None or mj is not None:
+                    break
+                new_speed = float(mf) if mf is not None else speed
+                if mf is not None and new_speed <= 0.0:
+                    break
+                nx = x if mx is None else float(mx)
+                ny = y if my is None else float(my)
+                nz = z if mz is None else float(mz)
+                ne = e if me is None else float(me) * factor
+            except ValueError:
+                break
+            if mx is not None:
+                nx += base_x if absolute else x
+            if my is not None:
+                ny += base_y if absolute else y
+            if mz is not None:
+                nz += base_z if absolute else z
+            if me is not None:
+                ne += base_e if absolute_e else e
+            if ne > max_e:
+                max_e = ne
+            x, y, z, e, speed = nx, ny, nz, ne, new_speed
+            if z > top_z:
+                top_z = z
+            lines.pop()
+            size += (len(line) if line.isascii() else len(line.encode())) + 1
+            count += 1
+            if not count % SKIP_BATCH and monotonic() >= deadline:
+                break
+        if not count:
+            return 0, None
+        gcode_move.last_position[:4] = [x, y, z, e]
+        if speed is not None:
+            gcode_move.speed = speed * gcode_move.speed_factor
+        self.last_speed = gcode_move.speed
+        self._ignore_move(gcode_move.last_position, gcode_move.speed)
+        state.max_excluded = max_e
+        return size, top_z - base_z
 
     cmd_EXCLUDE_OBJECT_START_help = (
         "Marks the beginning the current object as labeled"

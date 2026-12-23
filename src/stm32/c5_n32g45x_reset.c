@@ -46,3 +46,13 @@ command_c5_reset_bootloader(uint32_t *args)
 }
 DECL_COMMAND_FLAGS(command_c5_reset_bootloader, HF_IN_SHUTDOWN,
                    "c5_reset_bootloader");
+
+// Stock 2.0.2 IAPCommand looks this name up in the identify dictionary and
+// sends it when the boot stage does not answer, then retries the boot stage.
+void
+command_boot_restart(uint32_t *args)
+{
+    (void)args;
+    reset_with_flag(0);
+}
+DECL_COMMAND_FLAGS(command_boot_restart, HF_IN_SHUTDOWN, "boot_restart");
