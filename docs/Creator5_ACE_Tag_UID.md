@@ -229,9 +229,10 @@ has never been tested on hardware, and what works but not for the reason it was 
 trusting a read. The ones worth knowing here:
 
 - **A tag that answers before the spool moves cannot be attributed to a bay, and is applied anyway.**
-  On a shared reader this has set two lanes to each other's spools. The guards against it all depend
-  on having read the neighbour's tag before, so a first insert on a fresh pair is unguarded. Not
-  fixed.
+  On a shared reader this has set two lanes to each other's spools. The neighbour's tag is remembered,
+  also across a restart, and is not applied to this lane while the neighbour is loaded. Two cases are
+  still open: the neighbour's tag was never read, or the neighbour was ejected and its spool left in
+  the bay. Take an ejected spool out before inserting next to it.
 - **A spool swapped while the printer is off is not noticed.** The lane shows the previous one until the
   spool is inserted again.
 - **Do not send the ACE raw moves (`AFC_ACE_CMD`) while a lane is being staged.** Neither AFC nor the
@@ -240,8 +241,6 @@ trusting a read. The ones worth knowing here:
 - **A spool picked before the insert** (`SET_NEXT_SPOOL_ID`) is replaced by the unknown spool when the
   tag is not read.
 - **How it handles a feed that fails has only been tested against a simulated ACE,** not on a printer.
-- **When two lanes are staged at once,** AFC's "busy" flag clears when the first one is done, while the
-  second still feeds. Not fixed.
 
 Reads during a print are allowed, for refills. The identify stays off either way, since
 `skip_factory_autostage` turned it off permanently.
@@ -273,8 +272,8 @@ Only against a simulated ACE so far: `SET_SPOOL_ID` while Spoolman is down, a lo
 a lane is being staged, refused lane moves and calibrations, an eject that gives up waiting, and a feed
 that fails or loses its reply.
 
-Still to do: the "busy" flag above, a spool that is swapped while the ACE is busy with something else,
-and a lane whose staging failed part-way being staged again by itself.
+Still to do: the tag of an ejected neighbour whose spool is still in the bay (above), and a lane whose
+staging failed part-way being staged again by itself.
 
 ## Credits
 
