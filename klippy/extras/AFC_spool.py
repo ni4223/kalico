@@ -53,6 +53,10 @@ def _format_color_hex(value: str) -> str:
 MAX_UNATTENDED_MAPPING_CHANGES = 4
 
 class AFCSpool:
+    # Seconds between the attempts to reach Spoolman for the lanes PREP could not refresh,
+    # the last one repeats
+    SPOOLMAN_RETRY_DELAYS = (10., 30., 60.)
+
     def __init__(self, config: ConfigWrapper) -> None:
         """
         Basic setup, actual initialization happens in handle_connect/register_commands
@@ -83,6 +87,9 @@ class AFCSpool:
         # Per lane count of SET_FILAMENT_INFO FILAMENT_ID= edits, so a pending Spoolman
         # lookup can tell the id was set after it was sent
         self._filament_id_edits: dict[str, int] = {}
+        # Lanes on their saved data that Spoolman has not been able to refresh since PREP:
+        # lane name to (spool id, _spool_request_generation). Each PREP starts a new one.
+        self._saved_spools: dict[str, tuple[Union[int, str], int]] = {}
         # (lane, material) pairs already warned about in set_snapmaker_filament_params,
         # so a repeated sync/tool load doesn't log the same warning every time.
         self._unrecognized_material_warned: set[tuple[str, str]] = set()
@@ -1703,14 +1710,132 @@ class AFCSpool:
             if on_done is not None:
                 on_done()
 
+    def start_saved_spools(self) -> None:
+        """Starts a new list of lanes to refresh, which ends the retries for the old one."""
+        self._saved_spools = {}
+
+    def refresh_saved_spool(self, cur_lane: AFCLane, extruder_temp: Optional[float], *,
+                            gcmd: AFCGcmd) -> None:
+        """
+        Updates a lane from Spoolman after PREP has loaded its saved data. The lane keeps
+        that data when there is no answer. Once one lane had none the next ones are not asked
+        for, so PREP waits for Spoolman once at most.
+
+        :param cur_lane:      AFC lane with its saved data and spool id
+        :param extruder_temp: The lane's temperature before its saved data was loaded
+        :param gcmd: command context the Spoolman error and LED refresh are run through
+        """
+        self.cancel_spool_lookups(cur_lane)
+        down = bool(self._saved_spools)
+        self._saved_spools[cur_lane.name] = (cur_lane.spool_id,
+                                             cur_lane._spool_request_generation)
+        if down:
+            return
+        try:
+            self._refresh_saved_spool(cur_lane.name, gcmd, extruder_temp=extruder_temp)
+        except Exception as e:
+            self._saved_spools.pop(cur_lane.name, None)
+            self.afc.error.AFC_error(
+                f"Error when trying to get Spoolman data for ID:{cur_lane.spool_id}, Error: {e}",
+                False, gcmd=gcmd)
+
+    def report_saved_spools(self) -> None:
+        """Warns once about the lanes PREP could not refresh and starts the retries."""
+        if not self._saved_spools:
+            return
+        lanes = [f"{name} for spool {spool_id}"
+                 for name, (spool_id, _) in self._saved_spools.items()]
+        lanes[0] = lanes[0].replace(" for ", " keeps its saved data for ", 1)
+        self.logger.warning(f"Spoolman can't be reached. {', '.join(lanes)}. Trying again.")
+        self._schedule_retry(self._saved_spools, 0)
+
+    def _schedule_retry(self, waiting: dict[str, tuple[Union[int, str], int]],
+                        attempt: int) -> None:
+        """
+        :param waiting: The list this retry is for
+        :param attempt: How many retries it has had
+        """
+        delays = self.SPOOLMAN_RETRY_DELAYS
+        self.reactor.register_callback(
+            lambda eventtime: self._retry_saved_spools(waiting, attempt),
+            self.reactor.monotonic() + delays[min(attempt, len(delays) - 1)])
+
+    def _retry_saved_spools(self, waiting: dict[str, tuple[Union[int, str], int]],
+                            attempt: int) -> None:
+        """
+        Reactor callback, nothing may be raised out of it. Stops at the first lane without an
+        answer and tries again later. Ends when the list is empty or replaced, and at shutdown.
+        """
+        try:
+            for name in list(waiting):
+                if (waiting is not self._saved_spools
+                    or self.printer.is_shutdown()):
+                    return
+                if not self._refresh_saved_spool(name, "callback", retry=True):
+                    self._schedule_retry(waiting, attempt + 1)
+                    return
+        except Exception:
+            # The moonraker worker is closed when klipper disconnects
+            self.logger.debug(f"Spoolman retries ended\n{traceback.format_exc()}")
+
+    def _refresh_saved_spool(self, name: str, gcmd: AFCGcmd, *, retry: bool = False,
+                             extruder_temp: Optional[float] = None) -> bool:
+        """
+        Asks Spoolman for one lane of the list, and takes it off the list unless there was no
+        answer. A lane that has been changed since PREP is left as it is.
+
+        :param retry: Whether this is a later attempt: it saves the result, and the lane's
+                      filament id stays, as the saved one wins during PREP too
+        :param extruder_temp: Used instead of the saved one when Spoolman's temperatures are
+                              ignored and this is not a retry
+        :return: False when Spoolman can't be reached
+        """
+        waiting = self._saved_spools
+        spool_id, generation = waiting[name]
+        cur_lane = self.afc.lanes.get(name)
+
+        def changed() -> bool:
+            return (cur_lane is None
+                    or cur_lane._spool_request_generation != generation
+                    or cur_lane.spool_id != spool_id)
+
+        result = None
+        if not changed():
+            try:
+                result = self.afc.moonraker.get_spool(int(spool_id))
+            except self.afc.moonraker.SpoolmanUnreachable as e:
+                self.logger.debug(f"No Spoolman data for {name}, SpoolID {spool_id}: {e}")
+                if not changed():
+                    return False
+        del waiting[name]
+        if changed():
+            self.logger.debug(f"{name} changed, its saved SpoolID {spool_id} is not refreshed")
+        elif result is None:
+            self.logger.warning(f"Spoolman has no spool {spool_id}. {name} keeps its saved data.")
+        else:
+            if (not retry
+                and self.afc.ignore_spoolman_material_temps):
+                cur_lane.extruder_temp = extruder_temp
+            if (self._assign_spool_id(cur_lane, spool_id, retry, gcmd, result,
+                                      retry=retry)
+                and retry):
+                self.logger.debug(f"{name} refreshed from Spoolman, SpoolID {spool_id}")
+        return True
+
     def _assign_spool_id(self, cur_lane: AFCLane, SpoolID: Optional[Union[int, str]],
-                         save_vars: bool, gcmd: AFCGcmd) -> bool:
+                         save_vars: bool, gcmd: AFCGcmd,
+                         result: Optional[dict[str, Any]] = None, *,
+                         retry: bool = False) -> bool:
         """
         Apply only a current validated lookup; report rejected assignments.
 
         A different spool clears the lane's slicer filament id, which named the old
         spool's filament, unless `SET_FILAMENT_INFO FILAMENT_ID=` set one while the lookup
         was pending.
+
+        :param result: Spoolman's answer when the caller has it already
+        :param retry: The answer to a retry after PREP, possibly in the middle of a print:
+                      the slicer filament id and the led of a lane in the toolhead stay
         """
         cur_lane._spool_request_generation += 1
         generation = cur_lane._spool_request_generation
@@ -1719,7 +1844,8 @@ class AFCSpool:
             if SpoolID not in ('', None):
                 try:
                     filament_id_edits = self._filament_id_edits.get(cur_lane.name, 0)
-                    result = self.afc.moonraker.get_spool(int(SpoolID))
+                    if result is None:
+                        result = self.afc.moonraker.get_spool(int(SpoolID))
                     if (self.afc.lanes.get(cur_lane.name) is not cur_lane
                         or generation != cur_lane._spool_request_generation):
                         self.afc.logger.debug(
@@ -1733,6 +1859,8 @@ class AFCSpool:
                             f"SpoolId {SpoolID} already assigned to a lane, cannot assign to {cur_lane.name}.")
                         return False
 
+                    if result is None:
+                        raise ValueError(f"Spoolman has no spool {SpoolID}")
                     if (not isinstance(result, dict)
                         or not isinstance(result.get('filament'), dict)):
                         raise ValueError("Invalid Spoolman filament data")
@@ -1772,7 +1900,8 @@ class AFCSpool:
                         color_mode = ""
                     # The slicer filament id, when Spoolman stores one on the filament:
                     # it names a product, so it lives on the filament, not the spool
-                    filament_id = self._get_spoolman_extra(filament, "orca_filament_id")
+                    filament_id = ("" if retry else
+                                   self._get_spoolman_extra(filament, "orca_filament_id"))
                     id_edited = (self._filament_id_edits.get(cur_lane.name, 0)
                                  != filament_id_edits)
                     invalid_weight = (not self.disable_weight_check
@@ -1820,8 +1949,14 @@ class AFCSpool:
                     cur_lane.send_lane_data()
                     # Empty lanes keep their state color.
                     if (cur_lane.load_state
-                        and cur_lane.unit in self.afc.units):
+                        and cur_lane.unit in self.afc.units
+                        and not (retry and cur_lane.tool_loaded)):
                         cur_lane.unit_obj.lane_loaded(cur_lane, force=True, gcmd=gcmd)
+                except self.afc.moonraker.SpoolmanUnreachable as e:
+                    self.logger.debug(f"No Spoolman data for SpoolID {SpoolID}: {e}")
+                    self.logger.warning(
+                        f"Spoolman can't be reached. {cur_lane.name} was not changed.")
+                    return False
                 except Exception as e:
                     self.afc.error.AFC_error(
                         f"Error when trying to get Spoolman data for ID:{SpoolID}, Error: {e}",

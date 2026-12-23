@@ -647,6 +647,10 @@ class AFC_moonraker:
     """
     ERROR_STRING = "Error getting data from moonraker, check AFC.log for more information"
     REQUEST_TIMEOUT = 10
+
+    class SpoolmanUnreachable(Exception):
+        """Spoolman gave no answer, which says nothing about the spool."""
+
     sentinel: object = object()
 
     def __init__(self, host: str, port: str, logger: AFC_logger, reactor: Reactor) -> None:
@@ -939,25 +943,37 @@ class AFC_moonraker:
 
     def get_spool(self, id: int) -> Optional[dict[str, Any]]:
         """
-        Uses moonrakers proxy to query spoolID from spoolman
+        Uses moonrakers proxy to query spoolID from spoolman. Prints nothing to the console,
+        what to say about it is up to the caller.
 
         :param id: SpoolID to lookup and fetch data from spoolman
-        :return: Returns dictionary of spoolID, returns None if error occurred or ID does not exist
+        :return: Returns dictionary of spoolID, returns None if Spoolman has no such ID
+        :raises SpoolmanUnreachable: no answer, or an error other than an unknown ID
         """
-        resp = None
         request_payload = {
             "request_method": "GET",
-            "path": f"/v1/spool/{id}"
+            "path": f"/v1/spool/{id}",
+            # Tells "Spoolman has no such spool" from "Spoolman can't be reached"
+            "use_v2_response": True
         }
-        spool_url = urljoin(self.host, 'server/spoolman/proxy')
-        req = Request( spool_url, urlencode(request_payload).encode() )
+        req = Request(urljoin(self.host, 'server/spoolman/proxy'),
+                      json.dumps(request_payload).encode(),
+                      headers={"Content-Type": "application/json"}, method="POST")
 
-        resp = self._get_results(req)
-        if resp is not None:
-            resp = resp
-        else:
-            self.logger.info(f"SpoolID: {id} not found")
-        return resp
+        resp = self._get_results(req, print_error=False)
+        if not isinstance(resp, dict):
+            raise self.SpoolmanUnreachable("no answer from moonraker's Spoolman proxy")
+        if "response" not in resp and "error" not in resp:
+            # A moonraker without v2 responses sends the spool itself
+            return resp
+        error = resp.get("error")
+        if error:
+            status = error.get("status_code") if isinstance(error, dict) else None
+            if status == 404:
+                return None
+            raise self.SpoolmanUnreachable(f"Spoolman proxy error: {error}")
+        spool: Optional[dict[str, Any]] = resp.get("response")
+        return spool
 
     def check_for_td1(self) -> tuple[bool, bool, bool]:
         """

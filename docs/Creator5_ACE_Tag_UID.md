@@ -6,9 +6,9 @@ reader chip, asks Spoolman which spool that tag is linked to, and sets that spoo
 get the real spool, with its remaining weight and your own name for it, instead of whatever the tag
 was factory-stamped with.
 
-It adds no files to AFC's own code and no firmware of its own. It listens to two events
-`AFC_ACE` already sends (`afc_ace:stage_probe_begin`, `afc_ace:post_insert`) and borrows the ACE's
-reader for a few seconds per insert.
+It listens to events `AFC_ACE` sends during an insert and borrows the ACE's reader for a few seconds
+per insert. It has no firmware of its own. `AFC_ACE.py` and `AFC_ACE2_uid.py` belong together: take
+both from the same version of this branch.
 
 ## What you need before anything else
 
@@ -114,6 +114,9 @@ previous spool's data is never kept because a read failed. This goes for an inse
 where the spool is not turned and the read usually misses. Set the spool by hand, or re-insert it
 outside a print.
 
+A tag that was read while Spoolman can't be reached ends the same way, with a warning. There is no
+second try when Spoolman is back.
+
 A tag that *was* read but is not linked in Spoolman leaves the lane without a colour or spool id. Link
 the tag and re-insert.
 
@@ -197,7 +200,9 @@ as well — that line is in the log either way.
 | `the tag could not be read, …` | The read did not get far enough to say whether there is a tag. The rows below name the reasons. The lane is an unknown spool: re-insert, or set the spool by hand. |
 | `tag <uid> is not linked to a spool in Spoolman` | The read worked. Link that UID to a spool in Spoolman. |
 | `tag <uid>, Spoolman has no tag API` | Spoolman is older than 0.27. |
-| `tag <uid>, Spoolman not reachable` | Moonraker could not reach Spoolman. The lane is left alone. |
+| `tag <uid> was read, but Spoolman can't be reached` | On an insert. The lane becomes an unknown spool: set the spool by hand once Spoolman is back, or re-insert. |
+| `tag <uid>, Spoolman not reachable` | The same with `ACE_READ_UID`, which leaves the lane alone. |
+| `tag <uid> = spool <n>, but its data could not be fetched` | Spoolman knew the tag, then gave no usable data for the spool. The lane becomes an unknown spool. |
 | `tag <uid> is linked to filament <n> in Spoolman` | The tag is linked to a *filament*, not a spool. This module only sets spools. |
 | `tag <uid> = spool <n>, but <lane> has it loaded` | Two lanes would end up with the same spool. Nothing is changed; fix it in Spoolman or eject the other lane. |
 | `… two tags answered at once` | Both spools on a shared reader replied together and neither can be told apart. |
@@ -235,9 +240,41 @@ trusting a read. The ones worth knowing here:
 - **A spool picked before the insert** (`SET_NEXT_SPOOL_ID`) is replaced by the unknown spool when the
   tag is not read.
 - **How it handles a feed that fails has only been tested against a simulated ACE,** not on a printer.
+- **When two lanes are staged at once,** AFC's "busy" flag clears when the first one is done, while the
+  second still feeds. Not fixed.
 
 Reads during a print are allowed, for refills. The identify stays off either way, since
 `skip_factory_autostage` turned it off permanently.
+
+## If Spoolman can't be reached
+
+This part is in AFC itself and works without the tag read.
+
+- **At startup** each lane keeps the data AFC saved for it. You get one warning that names the lanes, and
+  AFC tries again after 10, 30 and 60 seconds, then every minute, without more messages. A lane you
+  change or eject in the meantime is left alone.
+- **`SET_SPOOL_ID`** changes nothing and says so in one warning. Send it again when Spoolman is back.
+- **A tag read on an insert** leaves an unknown spool, with one warning.
+- **A spool id Spoolman does not have** gets its own warning at startup, and the lane keeps its data.
+
+## What has been tested
+
+On one Creator 5 with one ACE 2 Pro on the patched firmware:
+
+| | |
+|---|---|
+| Insert with a linked tag, then eject | works |
+| Eject a lane while it is being staged: during the scan, just after the read, during AFC's own feed | the feed stops, one eject, nothing feeds afterwards |
+| Eject a lane while another one is being staged | waits, then ejects |
+| Restart with Spoolman down, then Spoolman back | lanes keep their data, then update by themselves |
+| Tag read while Spoolman is down | unknown spool, one warning, the insert finishes |
+
+Only against a simulated ACE so far: `SET_SPOOL_ID` while Spoolman is down, a load or tool unload while
+a lane is being staged, refused lane moves and calibrations, an eject that gives up waiting, and a feed
+that fails or loses its reply.
+
+Still to do: the "busy" flag above, a spool that is swapped while the ACE is busy with something else,
+and a lane whose staging failed part-way being staged again by itself.
 
 ## Credits
 

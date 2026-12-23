@@ -5877,6 +5877,80 @@ class UnreadTagTests(unittest.TestCase):
             if self.cached:
                 self.assertRecordKept(rig)
 
+    @staticmethod
+    def about_the_tag(rig):
+        return [(lvl, msg) for lvl, msg in rig.log.lines
+                if lvl != 'debug' and (NTAG in msg or 'unknown spool' in msg)]
+
+    def assertDownWarning(self, rig, outcome='lane set to an unknown spool'):
+        """The one line of it, a warning, and nothing else about the tag."""
+        self.assertEqual(self.about_the_tag(rig), [
+            ('warning', f"ACE UID: lane1: tag {NTAG} was read, but Spoolman can't be reached; "
+                        f"{outcome}")])
+
+    def spoolman_down(self, where):
+        rig = self.mid_print() if where == 'mid-print' else self.rig()
+        rig.afc.moonraker.state = 'down'
+        if where == 'during the feed':
+            rig.tag_at(300.0, Tag(NTAG))
+        else:
+            rig.chip.tags = [Tag(NTAG)]
+        return rig
+
+    WHERE = ('parked', 'during the feed', 'mid-print')
+
+    def test_a_tag_read_while_spoolman_is_down_leaves_an_unknown_spool(self):
+        for where in self.WHERE:
+            with self.subTest(where):
+                rig = self.spoolman_down(where)
+                rig.insert()
+                self.assertUnknownSpool(rig)
+                self.assertDownWarning(rig)
+
+    def test_a_tag_read_while_spoolman_is_down_is_still_known_as_this_slots(self):
+        """The reader is shared: the other lane has to go on ignoring this tag."""
+        for where in self.WHERE:
+            with self.subTest(where):
+                rig = self.spoolman_down(where)
+                rig.insert()
+                self.assertEqual(rig.module._sibling_uid(rig.unit, 1)[1], NTAG)
+                self.assertEqual(rig.unit._slot_inventory[0]['uid'], NTAG)
+
+    def test_spoolman_down_keeps_what_an_unread_tag_keeps(self):
+        for where in self.WHERE:
+            with self.subTest(where):
+                rig = self.spoolman_down(where)
+                stale(rig.lane)
+                rig.lane.remember_spool = True
+                rig.insert()
+                self.assertEqual(rig.lane.spool_id, STALE_LANE['spool_id'])
+                self.assertDownWarning(rig, 'the lane keeps its spool (remember_spool is on)')
+
+    def test_spoolman_that_goes_down_after_naming_the_tag(self):
+        """AFC asks for the spool's data itself, and warns itself when it can't."""
+        for where in self.WHERE:
+            with self.subTest(where):
+                rig = self.spoolman_down(where)
+                rig.afc.moonraker.state = 'ok'
+                rig.afc.moonraker.spools[NTAG] = 7
+                rig.afc.spool.set_spoolID = lambda lane, spool_id, gcmd=None: False
+                rig.insert()
+                self.assertUnknownSpool(rig)
+                self.assertEqual([lvl for lvl, _msg in self.about_the_tag(rig)], ['info'])
+
+    def test_one_outage_says_nothing_about_the_next_insert(self):
+        for before in ('insert', 'read by hand'):
+            with self.subTest(before):
+                rig = self.spoolman_down('parked')
+                if before == 'insert':
+                    rig.insert()
+                else:
+                    rig.module.read_and_apply(rig.lane, 0, True, 'gcmd')
+                rig.afc.moonraker.state = 'ok'
+                rig.afc.moonraker.spools[NTAG] = 7
+                rig.insert()
+                self.assertEqual(rig.lane.spool_id, 7)
+
     def test_firmware_without_register_commands_keeps_the_aces_own_read(self):
         """There the ACE's own tag read is the only source the lane has."""
         for printing in (False, True):

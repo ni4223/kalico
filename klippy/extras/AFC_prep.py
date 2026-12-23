@@ -161,6 +161,7 @@ class afcPrep:
         if self.afc.snapmaker_printer:
             self.logger.info("Snapmaker Printer Detected")
 
+        self.afc.spool.start_saved_spools()
         for lane in self.afc.lanes.keys():
             cur_lane = self.afc.lanes[lane]
 
@@ -171,47 +172,50 @@ class afcPrep:
             if cur_lane.unit in units:
                 if cur_lane.name in units[cur_lane.unit]:
                     if 'spool_id' in units[cur_lane.unit][cur_lane.name]: cur_lane.spool_id = units[cur_lane.unit][cur_lane.name]['spool_id']
-                    if self.afc.spoolman is not None and cur_lane.spool_id:
-                        self.afc.spool.set_spoolID(cur_lane, cur_lane.spool_id, save_vars=False,
-                                                   gcmd=gcmd)
-                    else:
-                        if 'material' in units[cur_lane.unit][cur_lane.name]:
-                            cur_lane.material = units[cur_lane.unit][cur_lane.name]['material']
-                        if 'color' in units[cur_lane.unit][cur_lane.name]:
-                            cur_lane.color = units[cur_lane.unit][cur_lane.name]['color']
-                        if 'multi_color_hexes' in units[cur_lane.unit][cur_lane.name]:
-                            cur_lane.multi_color = units[cur_lane.unit][cur_lane.name]['multi_color_hexes'] or []
-                        if 'color_mode' in units[cur_lane.unit][cur_lane.name]:
-                            cur_lane.color_mode = units[cur_lane.unit][cur_lane.name]['color_mode'] or ""
-                        if 'filament_name' in units[cur_lane.unit][cur_lane.name]:
-                            cur_lane.filament_name = units[cur_lane.unit][cur_lane.name]['filament_name']
-                        if 'spool_vendor' in units[cur_lane.unit][cur_lane.name]:
-                            cur_lane.spool_vendor = units[cur_lane.unit][cur_lane.name]['spool_vendor']
-                        if 'weight' in units[cur_lane.unit][cur_lane.name]:
-                            cur_lane.weight = units[cur_lane.unit][cur_lane.name]['weight']
-                        if 'density' in units[cur_lane.unit][cur_lane.name]:
-                            cur_lane.filament_density= units[cur_lane.unit][cur_lane.name]["density"]
-                        if 'diameter' in units[cur_lane.unit][cur_lane.name]:
-                            cur_lane.filament_diameter= units[cur_lane.unit][cur_lane.name]["diameter"]
-                        if 'empty_spool_weight' in units[cur_lane.unit][cur_lane.name]:
-                            cur_lane.empty_spool_weight= units[cur_lane.unit][cur_lane.name]["empty_spool_weight"]
-                        if 'bed_temp' in units[cur_lane.unit][cur_lane.name]: cur_lane.bed_temp = units[cur_lane.unit][cur_lane.name]['bed_temp']
-                        if 'extruder_temp' in units[cur_lane.unit][cur_lane.name]: cur_lane.extruder_temp = units[cur_lane.unit][cur_lane.name]['extruder_temp']
+                    ask_spoolman = self.afc.spoolman is not None and cur_lane.spool_id
+                    extruder_temp = cur_lane.extruder_temp
+                    if 'material' in units[cur_lane.unit][cur_lane.name]:
+                        cur_lane.material = units[cur_lane.unit][cur_lane.name]['material']
+                    if 'color' in units[cur_lane.unit][cur_lane.name]:
+                        cur_lane.color = units[cur_lane.unit][cur_lane.name]['color']
+                    if 'multi_color_hexes' in units[cur_lane.unit][cur_lane.name]:
+                        cur_lane.multi_color = units[cur_lane.unit][cur_lane.name]['multi_color_hexes'] or []
+                    if 'color_mode' in units[cur_lane.unit][cur_lane.name]:
+                        cur_lane.color_mode = units[cur_lane.unit][cur_lane.name]['color_mode'] or ""
+                    if 'filament_name' in units[cur_lane.unit][cur_lane.name]:
+                        cur_lane.filament_name = units[cur_lane.unit][cur_lane.name]['filament_name']
+                    if 'spool_vendor' in units[cur_lane.unit][cur_lane.name]:
+                        cur_lane.spool_vendor = units[cur_lane.unit][cur_lane.name]['spool_vendor']
+                    if 'weight' in units[cur_lane.unit][cur_lane.name]:
+                        cur_lane.weight = units[cur_lane.unit][cur_lane.name]['weight']
+                    if 'density' in units[cur_lane.unit][cur_lane.name]:
+                        cur_lane.filament_density= units[cur_lane.unit][cur_lane.name]["density"]
+                    if 'diameter' in units[cur_lane.unit][cur_lane.name]:
+                        cur_lane.filament_diameter= units[cur_lane.unit][cur_lane.name]["diameter"]
+                    if 'empty_spool_weight' in units[cur_lane.unit][cur_lane.name]:
+                        cur_lane.empty_spool_weight= units[cur_lane.unit][cur_lane.name]["empty_spool_weight"]
+                    if 'bed_temp' in units[cur_lane.unit][cur_lane.name]: cur_lane.bed_temp = units[cur_lane.unit][cur_lane.name]['bed_temp']
+                    if 'extruder_temp' in units[cur_lane.unit][cur_lane.name]: cur_lane.extruder_temp = units[cur_lane.unit][cur_lane.name]['extruder_temp']
+                    if not ask_spoolman:
                         cur_lane.need_purge = units[cur_lane.unit][cur_lane.name].get("need_purge", False)
 
-                        for attr_name in ("bed_temp", "extruder_temp", "weight"):
-                            value = getattr(cur_lane, attr_name, None)
-                            if value == "" or value == "NONE":
-                                setattr(cur_lane, attr_name, None)
-                            else:
-                                try:
-                                    if not isinstance(value, float):
-                                        if value:
-                                            setattr(cur_lane, attr_name, float(value))
-                                        else:
-                                            setattr(cur_lane, attr_name, 0)
-                                except (ValueError, TypeError):
-                                    setattr(cur_lane, attr_name, 0)
+                    for attr_name in ("bed_temp", "extruder_temp", "weight"):
+                        value = getattr(cur_lane, attr_name, None)
+                        if value == "" or value == "NONE":
+                            setattr(cur_lane, attr_name, None)
+                        else:
+                            try:
+                                if not isinstance(value, float):
+                                    if value:
+                                        setattr(cur_lane, attr_name, float(value))
+                                    else:
+                                        setattr(cur_lane, attr_name, 0)
+                            except (ValueError, TypeError):
+                                setattr(cur_lane, attr_name, 0)
+
+                    # On top of the saved data, which the lane keeps if there is no answer
+                    if ask_spoolman:
+                        self.afc.spool.refresh_saved_spool(cur_lane, extruder_temp, gcmd=gcmd)
 
                     if 'runout_lane' in units[cur_lane.unit][cur_lane.name]: cur_lane.runout_lane = units[cur_lane.unit][cur_lane.name]['runout_lane']
                     if cur_lane.runout_lane == '' or cur_lane.runout_lane == 'NONE': cur_lane.runout_lane = None
@@ -241,6 +245,8 @@ class afcPrep:
                         cur_lane.filament_id = units[cur_lane.unit][cur_lane.name]['filament_id']
                     # Commenting out until there is better handling of this variable as it could cause someone to not be able to load their lane if klipper crashes
                     # if 'status' in units[cur_lane.unit][cur_lane.name]: cur_lane.status = units[cur_lane.unit][cur_lane.name]['status']
+
+        self.afc.spool.report_saved_spools()
 
         for unit in self.afc.units.keys():
             try: cur_unit = self.afc.units[unit]

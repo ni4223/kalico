@@ -25,7 +25,8 @@
 #
 # An insert whose tag is not read, for whatever reason, ends as an unknown
 # spool: black, 1000g, no material, no spool id. The previous spool's data is
-# never kept because a read failed. Three things are left alone: a lane with
+# never kept because a read failed. A tag that was read while Spoolman can't be
+# reached ends the same way. Three things are left alone: a lane with
 # `remember_spool` on, a spool the user set by hand while the read was running,
 # and a unit whose firmware has no register commands.
 #
@@ -771,9 +772,16 @@ class Unread(NamedTuple):
     An insert that ended without a tag. `no_tag` is the claim that the spool has
     none, which takes a full turn past a working reader; anything short of that
     is a tag that could not be read, and `why` says what got in the way.
+
+    With `tag` set the read itself went well, but nothing came of it: Spoolman
+    could not say which spool the tag is, or AFC could not get that spool's data.
+    `why` is then the whole sentence.
     """
     why: str
     no_tag: bool = False
+    tag: str = ""
+    #: AFC has warned about it already, so the module's own line is not another one
+    warned: bool = False
 
 
 class FeedWatch:
@@ -999,6 +1007,9 @@ class AFC_ACE2_uid:
         self._stat_seconds = 0.0
         self._stat_recoveries = 0
         self._end_version: Optional[int] = None
+        # Lanes whose tag was read but not named, by the last `apply_uid`: a manual
+        # read leaves such a lane alone, an insert makes it an unknown spool
+        self._unnamed: Dict[str, Unread] = {}
         # Lanes whose staging hook fired this insert, so the at-rest post_insert
         # read knows it has nothing to add
         self._staged: Dict[str, float] = {}
@@ -1590,8 +1601,11 @@ class AFC_ACE2_uid:
         :return tuple: (message, True when the tag turned out to be the
             sibling's spool, so the read should go on without it)
         """
+        self._unnamed.pop(lane.name, None)
         kind, found = self.lookup_uid(uid, unit_name or "ace")
         if kind == "down":
+            self._unnamed[lane.name] = Unread(
+                f"tag {uid} was read, but Spoolman can't be reached", tag=uid)
             return f"{lane.name}: tag {uid}, Spoolman not reachable", False
         if kind == "old":
             return (f"{lane.name}: tag {uid}, Spoolman has no tag API "
@@ -1615,6 +1629,9 @@ class AFC_ACE2_uid:
             # An empty lane still remembering the spool: it moved here
             self.afc.spool.clear_values(holder)
         if not self.afc.spool.set_spoolID(lane, spool_id, gcmd=gcmd):
+            self._unnamed[lane.name] = Unread(
+                f"tag {uid} = spool {spool_id}, but its data could not be fetched",
+                tag=uid, warned=True)
             return f"{lane.name}: tag {uid} = spool {spool_id}, Spoolman lookup failed", False
         if lane.name == getattr(self.afc, "current", None):
             self.afc.spool.set_active_spool(spool_id)
@@ -2423,6 +2440,9 @@ class AFC_ACE2_uid:
             self._forget_uid(unit.name, slot)
             self._last.pop(lane.name, None)
             return Unread(f"only {sib_lane.name}'s tag answered")
+        unnamed = self._unnamed.pop(lane.name, None)
+        if unnamed is not None:
+            return unnamed
         # A hook turned away while this scan ran must not have the last word
         self._bare.pop(lane.name, None)
         if lane.spool_id:
@@ -2718,7 +2738,8 @@ class AFC_ACE2_uid:
     def _leave_unknown(self, lane: Any, unit: Any, slot: int,
                        mark: Tuple[int, Tuple[Any, ...]], unread: Unread) -> None:
         """
-        End an insert whose tag was not read: the lane shows an unknown spool,
+        End an insert whose tag was not read, or was read while nothing could
+        say which spool it is: the lane shows an unknown spool,
         never the previous one's data, and the console gets its one line.
 
         :param mark: `_spool_mark` from the start of the insert's read
@@ -2740,7 +2761,16 @@ class AFC_ACE2_uid:
             outcome = "lane set to an unknown spool"
         else:
             outcome = "the lane still shows its old filament data"
-        if unread.no_tag:
+        if unread.tag:
+            # The reader is shared, so the other lane must go on ignoring this tag
+            self._remember_uid(unit.name, slot, unread.tag)
+            try:
+                unit._slot_inventory[slot]["uid"] = unread.tag
+            except Exception:
+                pass
+            self._log("info" if unread.warned else "warning",
+                      f"{lane.name}: {unread.why}; {outcome}")
+        elif unread.no_tag:
             self._log("info", f"{lane.name}: {unread.why}; {outcome}")
         else:
             self._log("warning", f"{lane.name}: the tag could not be read, {unread.why}; "
@@ -2979,6 +3009,10 @@ class AFC_ACE2_uid:
                 return
             if not why:
                 msg, read = self._read_and_apply(lane, self.insert_read_seconds, True, "callback")
+                unnamed = self._unnamed.pop(lane.name, None)
+                if read and unnamed is not None:
+                    self._leave_unknown(lane, unit, slot, mark, unnamed)
+                    return
                 if read:
                     if lane.spool_id:
                         self._tagged[lane.name] = self._spool_mark(lane)
